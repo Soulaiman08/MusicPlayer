@@ -1,0 +1,59 @@
+<Grid x:Class="MusicPlayer.Views.Controls.TrackTableRow"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      x:Name="TrackRowGrid"
+      Height="48"
+      Margin="0"
+      HorizontalAlignment="Stretch"
+      SnapsToDevicePixels="True"
+      UseLayoutRounding="True"
+      TextOptions.TextFormattingMode="Ideal"
+      Cursor="Hand"
+      Background="Transparent">
+  <Grid.ColumnDefinitions>
+    <ColumnDefinition Width="48" MinWidth="0" />
+    <ColumnDefinition Width="0" MinWidth="0" />
+    <ColumnDefinition Width="0" MinWidth="0" />
+    <ColumnDefinition Width="0" MinWidth="0" />
+    <ColumnDefinition Width="0" MinWidth="0" />
+    <ColumnDefinition Width="0" MinWidth="0" />
+    <ColumnDefinition Width="40" MinWidth="0" />
+  </Grid.ColumnDefinitions>
+
+  <!-- Sharp full-bleed hover/playing highlight: first child, strictly behind
+       all content (thumbnail, text, options) so artwork is never washed out.
+       One bottom rule + native 1px column rules draw above it. -->
+  <Border x:Name="RowHighlight" Grid.Column="0" Grid.ColumnSpan="7" Margin="0" CornerRadius="0" Background="Transparent" IsHitTestVisible="False" />
+  <!-- Divider brushes come from the single k source via DynamicResource. -->
+  <Border x:Name="RowOutline" Grid.Column="0" Grid.ColumnSpan="7" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource AdaptiveTable.RowDividerBrush}" IsHitTestVisible="False" />
+  <!-- Side hairlines belong to the ROW (bounded to its 48px), not to the
+       outer frame: the 12px end-of-list clearance outside the last row stays
+       completely borderless. -->
+  <Border x:Name="RowSideOutline" Grid.Column="0" Grid.ColumnSpan="7" BorderThickness="1,0,1,0" BorderBrush="{DynamicResource AdaptiveTable.OuterBorderBrush}" IsHitTestVisible="False" />
+  <Border x:Name="ColDiv1" Grid.Column="1" Width="1" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="{DynamicResource AdaptiveTable.RowColumnDividerBrush}" IsHitTestVisible="False" />
+  <Border x:Name="ColDiv2" Grid.Column="2" Width="1" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="{DynamicResource AdaptiveTable.RowColumnDividerBrush}" IsHitTestVisible="False" />
+  <Border x:Name="ColDiv3" Grid.Column="3" Width="1" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="{DynamicResource AdaptiveTable.RowColumnDividerBrush}" IsHitTestVisible="False" />
+  <Border x:Name="ColDiv4" Grid.Column="4" Width="1" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="{DynamicResource AdaptiveTable.RowColumnDividerBrush}" IsHitTestVisible="False" />
+  <Border x:Name="ColDiv5" Grid.Column="5" Width="1" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="{DynamicResource AdaptiveTable.RowColumnDividerBrush}" IsHitTestVisible="False" />
+  <Border x:Name="ColDiv6" Grid.Column="6" Width="1" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="{DynamicResource AdaptiveTable.RowColumnDividerBrush}" IsHitTestVisible="False" />
+
+  <!-- 48x48 square artwork cell, no inset. Stretch="Fill" matches the WinUI
+       row (TrackTableRow.xaml): the full 16:9 frame is stretched into the
+       square, so nothing is letterboxed and the sides are never center-cropped. -->
+  <Border Grid.Column="0" Width="48" Height="48" ClipToBounds="True" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Center">
+    <Grid>
+      <Image x:Name="ArtworkImage" Width="48" Height="48" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Opacity="1" RenderOptions.BitmapScalingMode="Linear" />
+      <Path x:Name="FolderIcon" Data="{StaticResource Icon.Folder}" Fill="#99FFFFFF" Stretch="Uniform" Width="24" Height="24" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed" />
+    </Grid>
+  </Border>
+
+  <TextBlock x:Name="Cell0Text" Grid.Column="1" Foreground="#F8FAFC" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="12,0,8,0" TextTrimming="CharacterEllipsis" />
+  <TextBlock x:Name="Cell1Text" Grid.Column="2" Foreground="#B8C0D4" FontSize="12.5" FontWeight="Normal" VerticalAlignment="Center" Margin="12,0,8,0" TextTrimming="CharacterEllipsis" />
+  <TextBlock x:Name="Cell2Text" Grid.Column="3" Foreground="#B8C0D4" FontSize="12.5" FontWeight="Normal" VerticalAlignment="Center" Margin="12,0,8,0" TextTrimming="CharacterEllipsis" />
+  <TextBlock x:Name="Cell3Text" Grid.Column="4" Foreground="#94A3B8" FontSize="12" FontWeight="Normal" VerticalAlignment="Center" Margin="12,0,8,0" TextTrimming="CharacterEllipsis" />
+  <TextBlock x:Name="Cell4Text" Grid.Column="5" Foreground="#94A3B8" FontSize="11.5" FontWeight="Normal" VerticalAlignment="Center" Margin="12,0,8,0" TextTrimming="CharacterEllipsis" />
+
+  <Button x:Name="OptionsButton" Grid.Column="6" Style="{StaticResource APK_IconButton}" Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center" ToolTip="Options" Click="OptionsButton_Click">
+    <Path VerticalAlignment="Center" HorizontalAlignment="Center" Data="{StaticResource Icon.More}" Fill="#88FFFFFF" Stretch="Uniform" Width="13" Height="13" />
+  </Button>
+</Grid>

@@ -57,28 +57,52 @@ public sealed class AlbumArtProvider
         string? filePath,
         ImageQuality quality,
         ImagePriority priority,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool embeddedOnly = false,
+        int decodePixelWidth = 0)
     {
-        string? sourcePath = ResolveSourcePath(track, filePath);
+        string? sourcePath = embeddedOnly
+            ? ResolveEmbeddedOnlySourcePath(track)
+            : ResolveSourcePath(track, filePath);
         if (string.IsNullOrWhiteSpace(sourcePath)) return null;
 
         string normPath = SourceIdentity.NormalizePath(sourcePath);
+        int effectiveDecodePixelWidth = decodePixelWidth > 0 ? decodePixelWidth : 0;
+        string memoryKey = embeddedOnly
+            ? BuildEmbeddedOnlyMemoryKey(normPath, track, sourcePath, effectiveDecodePixelWidth, (int)quality)
+            : normPath;
 
-        // 1. Check Memory Cache
-        if (_memoryCache.TryGet(normPath, ImageKind.AlbumArt, quality, out var memCached) && memCached != null)
+        if (_memoryCache.TryGet(memoryKey, ImageKind.AlbumArt, quality, out var memCached) && memCached != null)
         {
             ImageDecodeMetrics.RecordMemoryHit();
             return memCached;
         }
         ImageDecodeMetrics.RecordMemoryMiss();
 
-        // 2. Single-flight request by (normPath + quality)
-        string flightKey = $"{normPath}:{(int)quality}";
+        string flightKey = $"{memoryKey}:{(int)quality}:embeddedOnly={embeddedOnly}:width={effectiveDecodePixelWidth}";
         ImageDecodeMetrics.RecordSingleFlightRequest();
         return await _singleFlight.RunOrJoinAsync(
             flightKey,
-            ct => LoadAndCacheArtAsync(track, sourcePath, normPath, quality, priority, ct),
+            ct => LoadAndCacheArtAsync(
+                track, sourcePath, normPath, quality, priority, ct,
+                embeddedOnly, effectiveDecodePixelWidth, memoryKey),
             cancellationToken).ConfigureAwait(false);
+    }
+
+    public ImageSource? TryGetEmbeddedOnlyFromMemory(
+        MusicTrack? track,
+        ImageQuality quality,
+        int decodePixelWidth)
+    {
+        string? sourcePath = NormalizeEmbeddedOnlyTrackPath(track);
+        if (string.IsNullOrWhiteSpace(sourcePath)) return null;
+
+        string normPath = SourceIdentity.NormalizePath(sourcePath);
+        string memoryKey = BuildEmbeddedOnlyMemoryKey(
+            normPath, track, sourcePath, decodePixelWidth > 0 ? decodePixelWidth : 0, (int)quality, probeFile: false);
+        return _memoryCache.TryGet(memoryKey, ImageKind.AlbumArt, quality, out var cached)
+            ? cached
+            : null; // memory-only: never opens the audio file or touches TagLib
     }
 
     private async Task<ImageSource?> LoadAndCacheArtAsync(
@@ -87,11 +111,14 @@ public sealed class AlbumArtProvider
         string normPath,
         ImageQuality quality,
         ImagePriority priority,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool embeddedOnly = false,
+        int decodePixelWidth = 0,
+        string? memoryKey = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        string cacheKey = string.IsNullOrWhiteSpace(memoryKey) ? normPath : memoryKey!;
 
-        // 3. Fast database & disk verification
         if (_databaseService != null)
         {
             var record = _databaseService.GetAlbumArtRecord(normPath);
@@ -107,15 +134,18 @@ public sealed class AlbumArtProvider
                 catch { }
             }
 
-            if (record != null && (sourceUnchanged || !sourceExists))
+            bool cacheSourceUsable = embeddedOnly
+                ? sourceUnchanged && sourceExists
+                : sourceUnchanged || !sourceExists;
+            bool sourceKindAllowed = !embeddedOnly || record?.SourceKind == (int)SourceKind.Embedded;
+
+            if (record != null && cacheSourceUsable)
             {
                 if (!record.HasArtwork)
                 {
-                    // Known to have no artwork; return null quickly
-                    return null;
+                    if (!embeddedOnly) return null;
                 }
-
-                if (!string.IsNullOrEmpty(record.ContentHash))
+                else if (sourceKindAllowed && !string.IsNullOrEmpty(record.ContentHash))
                 {
                     string? diskFile = null;
                     if (_diskCache.TryGetValidCachedFile(record.ContentHash, ImageQuality.Full, out var fullCachedFile) && fullCachedFile != null)
@@ -129,12 +159,12 @@ public sealed class AlbumArtProvider
                         var decodedFromDisk = await _scheduler.ScheduleAsync(
                             OperationType.ImageDecode,
                             priority,
-                            _ => Task.FromResult(ImageDecoder.DecodeFromFile(diskFile, quality, normPath)),
+                            _ => Task.FromResult(ImageDecoder.DecodeFromFile(diskFile, quality, normPath, decodePixelWidth)),
                             cancellationToken).ConfigureAwait(false);
 
                         if (decodedFromDisk != null)
                         {
-                            _memoryCache.Set(normPath, ImageKind.AlbumArt, quality, decodedFromDisk);
+                            _memoryCache.Set(cacheKey, ImageKind.AlbumArt, quality, decodedFromDisk);
                             return decodedFromDisk;
                         }
                     }
@@ -146,17 +176,17 @@ public sealed class AlbumArtProvider
             }
         }
 
-        // 4. Extraction required (off-UI thread via scheduler)
         ExtractedArt? extracted = await _scheduler.ScheduleAsync(
             OperationType.TagLibExtraction,
             priority,
-            ct => Task.FromResult(ExtractArtwork(sourcePath, track, ct)),
+            ct => Task.FromResult(embeddedOnly
+                ? ExtractEmbeddedArtwork(sourcePath, ct)
+                : ExtractArtwork(sourcePath, track, ct)),
             cancellationToken).ConfigureAwait(false);
 
         if (extracted == null || extracted.RawBytes == null || extracted.RawBytes.Length == 0)
         {
-            // Record in DB that no artwork exists to avoid re-extraction
-            if (_databaseService != null && File.Exists(sourcePath))
+            if (_databaseService != null && File.Exists(sourcePath) && !embeddedOnly)
             {
                 try
                 {
@@ -180,18 +210,16 @@ public sealed class AlbumArtProvider
         string contentHash = SourceIdentity.ComputeSha256(extracted.RawBytes);
         bool isPng = IsPngBytes(extracted.RawBytes);
 
-        // 5. Decode target quality
         var decoded = await _scheduler.ScheduleAsync(
             OperationType.ImageDecode,
             priority,
-            _ => Task.FromResult(ImageDecoder.Decode(extracted.RawBytes, quality, normPath)),
+            _ => Task.FromResult(ImageDecoder.Decode(extracted.RawBytes, quality, normPath, decodePixelWidth)),
             cancellationToken).ConfigureAwait(false);
 
         if (decoded != null)
         {
-            _memoryCache.Set(normPath, ImageKind.AlbumArt, quality, decoded);
+            _memoryCache.Set(cacheKey, ImageKind.AlbumArt, quality, decoded);
 
-            // 6. Save ONLY the single original-quality asset to disk cache (Harmonoid-style) and update DB record
             try
             {
                 string? fullSavedPath = await _diskCache.SaveAtomicAsync(
@@ -212,8 +240,8 @@ public sealed class AlbumArtProvider
                     rec.FileSizeBytes = fi.Length;
                     rec.LastModifiedUtcTicks = fi.LastWriteTimeUtc.Ticks;
                     rec.ContentHash = contentHash;
-                    rec.SourceKind = (int)extracted.Kind;
-                    rec.SourceArtPath = extracted.SourceArtPath;
+                    rec.SourceKind = embeddedOnly ? (int)SourceKind.Embedded : (int)extracted.Kind;
+                    rec.SourceArtPath = embeddedOnly ? sourcePath : extracted.SourceArtPath;
                     rec.HasArtwork = true;
                     rec.SchemaVersion = 4;
                     rec.LastVerifiedUtcTicks = DateTime.UtcNow.Ticks;
@@ -301,6 +329,82 @@ public sealed class AlbumArtProvider
         _databaseService?.DeleteAlbumArtRecord(normPath);
     }
 
+    private static string? NormalizeEmbeddedOnlyTrackPath(MusicTrack? track)
+    {
+        if (string.IsNullOrWhiteSpace(track?.FilePath)) return null;
+        string sourcePath;
+        try { sourcePath = SourceIdentity.NormalizePath(track.FilePath.Trim()); }
+        catch { return null; }
+        return IsAudioPath(sourcePath) ? sourcePath : null;
+    }
+
+    private static string? ResolveEmbeddedOnlySourcePath(MusicTrack? track)
+    {
+        string? sourcePath = NormalizeEmbeddedOnlyTrackPath(track);
+        return sourcePath != null && File.Exists(sourcePath) ? sourcePath : null;
+    }
+
+    private static string BuildEmbeddedOnlyMemoryKey(
+        string normalizedTrackPath,
+        MusicTrack? track,
+        string sourcePath,
+        int decodePixelWidth,
+        int quality,
+        bool probeFile = true)
+    {
+        // Prefer persisted metadata so the synchronous probe does no disk stat.
+        long fileSize = track?.FileSize ?? 0;
+        long lastModifiedUtcTicks = track is { DateModified: > 0 }
+            ? DateTimeOffset.FromUnixTimeSeconds(track.DateModified).UtcTicks
+            : 0;
+        if ((fileSize <= 0 || lastModifiedUtcTicks <= 0) && probeFile)
+        {
+            try
+            {
+                var info = new FileInfo(sourcePath);
+                if (info.Exists)
+                {
+                    fileSize = info.Length;
+                    lastModifiedUtcTicks = info.LastWriteTimeUtc.Ticks;
+                }
+            }
+            catch { }
+        }
+
+        return $"{normalizedTrackPath}|{fileSize}|{lastModifiedUtcTicks}|embeddedOnly|{decodePixelWidth}|{quality}";
+    }
+
+    internal static ExtractedArt? ExtractEmbeddedArtwork(string sourcePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath) || !IsAudioPath(sourcePath))
+            return null;
+
+        try
+        {
+            using var tagFile = TagLib.File.Create(sourcePath);
+            TagLib.IPicture? best = null;
+            foreach (var picture in tagFile.Tag.Pictures)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (picture.Data.Data == null || picture.Data.Data.Length == 0) continue;
+                if (!IsImageMime(picture.MimeType)) continue;
+
+                if (picture.Type == TagLib.PictureType.FrontCover)
+                {
+                    best = picture;
+                    break;
+                }
+                best ??= picture;
+            }
+
+            if (best?.Data.Data == null || best.Data.Data.Length == 0) return null;
+            return new ExtractedArt(best.Data.Data, SourceKind.Embedded, sourcePath);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { return null; }
+    }
+
     public static string? ResolveSourcePath(MusicTrack? track, string? filePath)
     {
         if (!string.IsNullOrWhiteSpace(track?.AlbumArtPath) && File.Exists(track.AlbumArtPath))
@@ -334,7 +438,7 @@ public sealed class AlbumArtProvider
             {
                 try
                 {
-                    var bytes = File.ReadAllBytes(sourcePath);
+                    var bytes = MusicPlayer.Utilities.AtomicFile.ReadAllBytesShared(sourcePath);
                     if (bytes.Length > 0) return new ExtractedArt(bytes, SourceKind.External, sourcePath);
                 }
                 catch { }
@@ -382,7 +486,7 @@ public sealed class AlbumArtProvider
                         string sidecarPath = Path.Combine(dir, sidecarName);
                         if (File.Exists(sidecarPath))
                         {
-                            var bytes = File.ReadAllBytes(sidecarPath);
+                            var bytes = MusicPlayer.Utilities.AtomicFile.ReadAllBytesShared(sidecarPath);
                             if (bytes.Length > 0) return new ExtractedArt(bytes, SourceKind.Sidecar, sidecarPath);
                         }
                     }
@@ -418,7 +522,10 @@ public sealed class AlbumArtProvider
                ext.Equals(".wav", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".wma", StringComparison.OrdinalIgnoreCase) ||
-               ext.Equals(".opus", StringComparison.OrdinalIgnoreCase);
+               ext.Equals(".opus", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".aiff", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ape", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ac3", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

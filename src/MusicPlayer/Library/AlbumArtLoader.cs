@@ -262,6 +262,7 @@ public class AlbumArtLoader : IDisposable
     private readonly ConcurrentDictionary<string, long> _largeCacheSizes = new();
     private readonly ConcurrentDictionary<string, long> _fullCacheSizes = new();
     private readonly ConcurrentDictionary<string, byte> _inFlightKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _bgArtGate = new(3, 3);
     private long _currentCacheBytes;
     private long _currentSmallCacheBytes;
     private long _currentMediumCacheBytes;
@@ -343,19 +344,6 @@ public class AlbumArtLoader : IDisposable
     private volatile bool _disposed;
 
     private static volatile bool _scrollingActive;
-    private static long _perfMediumCalls;
-    private static long _perfMediumUiCalls;
-    private static long _perfMediumWorkerCalls;
-    private static long _perfMediumCacheHits;
-    private static long _perfMediumCacheMisses;
-    private static long _perfMediumDiskHits;
-    private static long _perfMediumThumbnailHits;
-    private static long _perfMediumDecodeCount;
-    private static long _perfMediumDecodeTicks;
-    private static long _perfMediumUiDecodeCount;
-    private static long _perfMediumUiDecodeTicks;
-    private static long _perfMediumCallTicks;
-    private static long _perfMediumUiCallTicks;
     private static AlbumArtUiProbe? _activeUiImageProbe;
 
     [DllImport("kernel32.dll")]
@@ -410,19 +398,19 @@ public class AlbumArtLoader : IDisposable
     }
 
     internal static AlbumArtPerfSnapshot GetPerfSnapshot() => new(
-        Interlocked.Read(ref _perfMediumCalls),
-        Interlocked.Read(ref _perfMediumUiCalls),
-        Interlocked.Read(ref _perfMediumWorkerCalls),
-        Interlocked.Read(ref _perfMediumCacheHits),
-        Interlocked.Read(ref _perfMediumCacheMisses),
-        Interlocked.Read(ref _perfMediumDiskHits),
-        Interlocked.Read(ref _perfMediumThumbnailHits),
-        Interlocked.Read(ref _perfMediumDecodeCount),
-        Interlocked.Read(ref _perfMediumDecodeTicks),
-        Interlocked.Read(ref _perfMediumUiDecodeCount),
-        Interlocked.Read(ref _perfMediumUiDecodeTicks),
-        Interlocked.Read(ref _perfMediumCallTicks),
-        Interlocked.Read(ref _perfMediumUiCallTicks));
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0);
 
     public static bool ScrollingActive => _scrollingActive;
 
@@ -493,6 +481,10 @@ public class AlbumArtLoader : IDisposable
     public ImageSource? LoadAlbumArt(string? filePath)
         => LoadAlbumArtInternal(filePath, null);
 
+    /// <summary>Memory-only embedded-art probe: no TagLib, no disk, no extraction.</summary>
+    public ImageSource? TryGetEmbeddedTrackArt(MusicTrack? track, int decodePixelWidth)
+        => _coordinator.TryGetEmbeddedTrackArt(track, ImageQuality.Thumbnail, decodePixelWidth);
+
     public ImageSource? LoadAlbumArt(MusicTrack? track)
     {
         if (track == null) return GetDefaultAlbumArt();
@@ -552,9 +544,52 @@ public class AlbumArtLoader : IDisposable
     public ImageSource? LoadSmallAlbumArt(MusicTrack? track)
     {
         if (track == null) return GetDefaultAlbumArt();
-        string? path = ResolveTrackArtPath(track);
+        var cached = TryGetSmallAlbumArt(track);
+        if (cached != null) return cached;
+
+        // The provider resolves AlbumArtPath and file fallback on its worker thread.
+        string? path = track.FilePath;
         if (string.IsNullOrWhiteSpace(path)) return GetDefaultAlbumArt();
         return LoadSmallAlbumArtInternal(path, track);
+    }
+
+    internal ImageSource? TryGetSmallAlbumArt(MusicTrack track)
+    {
+        if (!string.IsNullOrWhiteSpace(track.AlbumArtPath))
+        {
+            var sharedArt = _coordinator.TryGetAlbumArt(track.AlbumArtPath, ImageQuality.Small);
+            if (sharedArt != null) return sharedArt;
+        }
+
+        string? path = track.FilePath;
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (_smallCache.TryGetValue(path, out var direct) && direct != null) return direct;
+        return _coordinator.TryGetAlbumArt(path, ImageQuality.Small);
+    }
+
+    internal async Task<ImageSource?> LoadSmallAlbumArtAsync(
+        MusicTrack track,
+        CancellationToken requestToken)
+    {
+        var cached = TryGetSmallAlbumArt(track);
+        if (cached != null) return cached;
+
+        string? path = track.FilePath;
+        if (string.IsNullOrWhiteSpace(path)) return GetDefaultAlbumArt();
+
+        ImageSource? result = await Task.Run(
+            () => _coordinator.LoadAlbumArtAsync(
+                track,
+                path,
+                ImageQuality.Small,
+                ImagePriority.Visible,
+                CancellationToken.None),
+            requestToken).ConfigureAwait(false);
+
+        if (result != null)
+            StoreBounded(_smallCache, _smallCacheSizes, ref _currentSmallCacheBytes, SmallCacheBudgetBytes, path, result);
+
+        return result;
     }
 
     public ImageSource? LoadSmallAlbumArt(string? filePath)
@@ -568,8 +603,7 @@ public class AlbumArtLoader : IDisposable
         if (_disposed) return GetDefaultAlbumArt();
 
         if (_smallCache.TryGetValue(path, out var direct) && direct != null) return direct;
-        var mem = _coordinator.TryGetAlbumArt(track, ImageQuality.Small)
-               ?? _coordinator.TryGetAlbumArt(path, ImageQuality.Small);
+        var mem = _coordinator.TryGetAlbumArt(path, ImageQuality.Small);
         if (mem != null)
         {
             StoreBounded(_smallCache, _smallCacheSizes, ref _currentSmallCacheBytes, SmallCacheBudgetBytes, path, mem);
@@ -720,8 +754,11 @@ public class AlbumArtLoader : IDisposable
             Task task = Task.Run(async () =>
             {
                 ImageSource? result = null;
+                bool acquired = false;
                 try
                 {
+                    await _bgArtGate.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
+                    acquired = true;
                     result = await _coordinator.LoadAlbumArtAsync(track, path, quality, ImagePriority.Visible, _lifetimeCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { }
@@ -731,22 +768,49 @@ public class AlbumArtLoader : IDisposable
                 }
                 finally
                 {
+                    if (acquired) _bgArtGate.Release();
                     _inFlightKeys.TryRemove(flightKey, out _);
                     // ALWAYS clean up pending entry regardless of success/failure/cancellation
-                    if (pendingImages.TryRemove(path, out var p) && p != null)
+                    if (pendingImages.TryRemove(path, out var p)
+                        && p != null
+                        && result != null
+                        && !_disposed
+                        && !_lifetimeCts.IsCancellationRequested)
                     {
                         Dispatcher d = p.Dispatcher;
                         if (!d.HasShutdownStarted && !d.HasShutdownFinished)
                         {
-                            await d.BeginInvoke(new Action(() =>
+                            DispatcherPriority applyPriority = quality == ImageQuality.Small
+                                ? DispatcherPriority.Background
+                                : DispatcherPriority.Render;
+                            try
                             {
-                                try
+                                await d.InvokeAsync(() =>
                                 {
-                                    if (result != null)
-                                        p.SetSource(result);
-                                }
-                                catch { }
-                            }), DispatcherPriority.Render);
+                                    if (!_disposed && !_lifetimeCts.IsCancellationRequested)
+                                    {
+                                        try
+                                        {
+                                            p.SetSource(result);
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            _logger?.LogWarning(ex, "Failed to apply progressive album art for {Path}", path);
+                                        }
+                                    }
+                                }, applyPriority).Task.ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (d.HasShutdownStarted || d.HasShutdownFinished)
+                            {
+                            }
+                            catch (InvalidOperationException ex) when (d.HasShutdownStarted || d.HasShutdownFinished)
+                            {
+                                _logger?.LogDebug(ex, "Progressive album art dispatcher shut down for {Path}", path);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger?.LogWarning(ex, "Failed to dispatch progressive album art for {Path}", path);
+                            }
                         }
                     }
                 }
@@ -839,7 +903,7 @@ public class AlbumArtLoader : IDisposable
 
             Parallel.ForEach(list, new ParallelOptions
             {
-                MaxDegreeOfParallelism = 4,
+                MaxDegreeOfParallelism = 2,
                 CancellationToken = cancellationToken
             }, track =>
             {
@@ -865,7 +929,7 @@ public class AlbumArtLoader : IDisposable
 
             Parallel.ForEach(list, new ParallelOptions
             {
-                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+                MaxDegreeOfParallelism = 2,
                 CancellationToken = cancellationToken
             }, album =>
             {

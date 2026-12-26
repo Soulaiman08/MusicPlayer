@@ -17,10 +17,8 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
-using System.Windows.Shell;
 using System.Windows.Threading;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.UI.Windowing;
 using MusicPlayer.Library;
 using MusicPlayer.Lyrics;
 using MusicPlayer.Models;
@@ -34,8 +32,6 @@ namespace MusicPlayer.Views
 {
     public partial class MainWindow : Window
     {
-        private AppWindow? _appWindow;
-        private bool _usesAppWindowTitleBar;
 
         // Windows messages handled in WndProc. WM_TRAYICON has to match the value
         // SystemTrayService stores in NOTIFYICONDATA.uCallbackMessage.
@@ -46,9 +42,276 @@ namespace MusicPlayer.Views
 
         private WindowsIntegrationService? _winIntegration;
         private SystemTrayService? _trayService;
+        private bool _servicesInitialized;
+        private List<Playlist> _playlistNameValidationSnapshot = new();
 
         /// <summary>The shell view model this window drives.</summary>
         public MainViewModel? ViewModel { get; set; }
+        private readonly SpeakerIconAnimator _miniPlayerSpeakerAnimator;
+        private FrameworkElement? _lastClosedContextMenuTarget;
+        private DateTime _lastClosedContextMenuUtc = DateTime.MinValue;
+        private FrameworkElement? _suppressContextMenuReopen;
+        private long _lastClosedTicks;
+        private long _lastContextMenuClosedTick;
+        private long _lastGlobalContextMenuClosedTick;
+        private FrameworkElement? _lastGlobalContextMenuPlacementTarget;
+
+        // Universal toggle-dismiss guard (covers EVERY ContextMenu, including
+        // declarative right-click menus that bypass ShowTrackContextMenu):
+        // class handler on ContextMenu.ClosedEvent records close time + target;
+        // class handler on ButtonBase.ClickEvent (runs BEFORE instance Click
+        // handlers) swallows the pending Click when it is the dismiss click.
+        // Foolproof dismiss-click state machine (zero coordinate/DPI/timer math):
+        // a menu closed by a mouse press always has Mouse.LeftButton == Pressed
+        // inside Closed; the very next ButtonBase.Click is that same press being
+        // replayed onto the window underneath and must be swallowed exactly once.
+        private static bool _suppressNextClickFromMenuDismiss;
+
+        private void OnAnyContextMenuClosed(object sender, RoutedEventArgs e)
+        {
+            _lastGlobalContextMenuClosedTick = Environment.TickCount64;
+            _lastGlobalContextMenuPlacementTarget = (sender as ContextMenu)?.PlacementTarget as FrameworkElement;
+            if (Mouse.LeftButton == MouseButtonState.Pressed)
+            {
+                _suppressNextClickFromMenuDismiss = true;
+                // If the press lands on empty space (no Click follows), reset
+                // right after the current input cycle so the flag never leaks.
+                Dispatcher.CurrentDispatcher.BeginInvoke(
+                    System.Windows.Threading.DispatcherPriority.Background,
+                    new Action(() => _suppressNextClickFromMenuDismiss = false));
+            }
+        }
+
+        private ButtonBase? _lastMenuTriggerButton;
+        private FrameworkElement? _activeFlyoutTrigger;
+
+        // Non-modal Popup flyout (WinUI MenuFlyout parity): unlike ContextMenu
+        // it does not hold Win32 subtree capture, so hover/click on buttons
+        // underneath stays alive while it is open. Toggle-dismiss is handled
+        // natively: a press on the active trigger closes it here (pre-Click)
+        // with Handled=true so Button.Click can never re-open it.
+        private void ActionFlyout_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (ActionFlyoutLayer.Visibility != Visibility.Visible) return;
+            if (IsInsideElement(e.OriginalSource, ActionFlyoutCard)) return; // menu item click proceeds
+            if (_activeFlyoutTrigger != null && IsInsideElement(e.OriginalSource, _activeFlyoutTrigger))
+            {
+                CloseActionFlyout();
+                e.Handled = true; // toggle-dismiss: swallow this press so Click never re-opens
+                return;
+            }
+            CloseActionFlyout(); // anywhere else: close, but let this click reach its target
+        }
+
+        private void ActionFlyout_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (ActionFlyoutLayer.Visibility != Visibility.Visible) return;
+            if (IsInsideElement(e.OriginalSource, ActionFlyoutCard)) return;
+            CloseActionFlyout(); // right-click elsewhere proceeds unhandled
+        }
+
+        private void CloseActionFlyout()
+        {
+            if (ActionFlyoutLayer.Visibility != Visibility.Visible) return;
+            var trigger = _activeFlyoutTrigger;
+            ActionFlyoutLayer.Visibility = Visibility.Collapsed;
+            _activeFlyoutTrigger = null;
+            if (trigger != null)
+            {
+                _lastClosedContextMenuTarget = trigger;
+                _lastClosedContextMenuUtc = DateTime.UtcNow;
+                NoteMenuClosedOnAnchor(trigger);
+            }
+        }
+
+        private Button ActionFlyoutItem(string text, string iconKey, Action onClick, bool danger = false)
+        {
+            var iconBrush = danger
+                ? new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0x5C, 0x5C))
+                : new SolidColorBrush(Color.FromArgb(0xFF, 0xD0, 0xD7, 0xE5));
+            var icon = new System.Windows.Shapes.Path
+            {
+                Data = (Geometry)FindResource(iconKey),
+                Stretch = Stretch.Uniform,
+                Width = 16,
+                Height = 16,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            };
+            if (iconKey is "EyeOutlineGeometry" or "EyeOffOutlineGeometry")
+            {
+                // Eye / eye-off are stroke vectors (same as the Folders
+                // breadcrumb): fill would turn the open outline into a blob.
+                icon.Fill = null;
+                icon.Stroke = iconBrush;
+                icon.StrokeThickness = 1.8;
+                icon.StrokeStartLineCap = PenLineCap.Round;
+                icon.StrokeEndLineCap = PenLineCap.Round;
+                icon.StrokeLineJoin = PenLineJoin.Round;
+            }
+            else
+            {
+                icon.Fill = iconBrush;
+            }
+            var label = new TextBlock
+            {
+                Text = text,
+                FontSize = 13,
+                Foreground = danger ? new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0x5C, 0x5C)) : Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var panel = new StackPanel { Orientation = Orientation.Horizontal };
+            panel.Children.Add(icon);
+            panel.Children.Add(label);
+            var item = new Button
+            {
+                Content = panel,
+                Style = (Style)FindResource("ActionFlyoutItemStyle"),
+            };
+            item.Click += (_, _) =>
+            {
+                CloseActionFlyout();
+                onClick();
+            };
+            return item;
+        }
+
+        private void ActionFlyoutSeparator()
+            => ActionFlyoutItemsHost.Children.Add(new Separator { Style = (Style)FindResource("TrackContextMenuSeparatorStyle") });
+
+        private void ShowActionFlyout(FrameworkElement? anchor, PlacementMode placement)
+        {
+            ActionFlyoutLayer.Visibility = Visibility.Visible;
+            ActionFlyoutCard.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            ActionFlyoutLayer.UpdateLayout();
+            double cardW = ActionFlyoutCard.ActualWidth > 0 ? ActionFlyoutCard.ActualWidth : ActionFlyoutCard.DesiredSize.Width;
+            double cardH = ActionFlyoutCard.ActualHeight > 0 ? ActionFlyoutCard.ActualHeight : ActionFlyoutCard.DesiredSize.Height;
+            double hostW = ActionFlyoutLayer.ActualWidth > 0 ? ActionFlyoutLayer.ActualWidth : ActualWidth;
+            double hostH = ActionFlyoutLayer.ActualHeight > 0 ? ActionFlyoutLayer.ActualHeight : ActualHeight;
+
+            double left, top;
+            if (anchor != null && placement != PlacementMode.MousePoint)
+            {
+                Point topLeft = anchor.TranslatePoint(new Point(0, 0), ActionFlyoutLayer);
+                left = topLeft.X + anchor.ActualWidth - cardW; // right edges aligned
+                if (left < 8) left = topLeft.X;
+                top = topLeft.Y + anchor.ActualHeight + 4; // directly below the button
+                if (placement == PlacementMode.Top || top + cardH > hostH - 8)
+                    top = topLeft.Y - cardH - 4; // flip above
+            }
+            else
+            {
+                Point mousePt = Mouse.GetPosition(ActionFlyoutLayer);
+                left = mousePt.X;
+                top = mousePt.Y;
+            }
+            left = Math.Clamp(left, 8, Math.Max(8, hostW - cardW - 8));
+            top = Math.Clamp(top, 8, Math.Max(8, hostH - cardH - 8));
+            Canvas.SetLeft(ActionFlyoutCard, left);
+            Canvas.SetTop(ActionFlyoutCard, top);
+            _activeFlyoutTrigger = anchor;
+        }
+
+        // Dismiss-click test with ZERO PlacementTarget dependency: the menu
+        // closed <500ms ago AND the physical cursor is inside this button AND
+        // this button is the recorded trigger (or no trigger was recorded,
+        // e.g. declarative right-click menus). A different button fails the
+        // identity check and opens normally on its first click.
+        private bool IsDismissClickOnSameButton(ButtonBase? clicked)
+        {
+            if (clicked == null || _lastGlobalContextMenuClosedTick == 0) return false;
+            if (Environment.TickCount64 - _lastGlobalContextMenuClosedTick >= 500) return false;
+            bool sameOrUnknown = _lastMenuTriggerButton == null
+                || ReferenceEquals(clicked, _lastMenuTriggerButton);
+            if (!sameOrUnknown) return false;
+            return IsCursorInsideElement(clicked);
+        }
+
+        private void OnAnyButtonClickPreviewGuard(object sender, RoutedEventArgs e)
+        {
+            if (_suppressNextClickFromMenuDismiss)
+            {
+                _suppressNextClickFromMenuDismiss = false;
+                _lastMenuTriggerButton = null;
+                e.Handled = true; // the replayed dismiss click: swallow it exactly once
+                return;
+            }
+            if (sender is not ButtonBase clickedButton) return;
+            if (!IsDismissClickOnSameButton(clickedButton)) return;
+            _lastMenuTriggerButton = null;
+            e.Handled = true; // dismiss click: no Click handler may re-open the menu
+        }
+
+        private static bool IsAncestorOf(DependencyObject ancestor, DependencyObject? descendant)
+        {
+            for (DependencyObject? node = descendant; node != null; node = VisualTreeHelper.GetParent(node))
+            {
+                if (ReferenceEquals(node, ancestor)) return true;
+            }
+            return false;
+        }
+
+        private bool IsCursorInsideElement(FrameworkElement element)
+        {
+            if (!GetCursorPos(out var cursor)) return false;
+            Point topLeft = element.PointToScreen(new Point(0, 0));
+            Point bottomRight = element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight));
+            double minX = Math.Min(topLeft.X, bottomRight.X), maxX = Math.Max(topLeft.X, bottomRight.X);
+            double minY = Math.Min(topLeft.Y, bottomRight.Y), maxY = Math.Max(topLeft.Y, bottomRight.Y);
+            return cursor.X >= minX && cursor.X <= maxX && cursor.Y >= minY && cursor.Y <= maxY;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out Win32Point lpPoint);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct Win32Point
+        {
+            public int X;
+            public int Y;
+        }
+
+        // Infallible dismiss-click check: a ContextMenu that just closed
+        // (<350ms ago) while the PHYSICAL cursor (Win32 GetCursorPos - immune
+        // to WPF capture-release staleness and anchor/sender reference
+        // mismatches) sits inside this button's screen bounds means the
+        // pending Click is the very click that dismissed the menu.
+        private bool WasDismissClickOnAnchor(FrameworkElement? anchor)
+        {
+            if (anchor == null || _lastContextMenuClosedTick == 0) return false;
+            if (Environment.TickCount64 - _lastContextMenuClosedTick >= 350) return false;
+            if (!GetCursorPos(out var cursor)) return false;
+            Point topLeft = anchor.PointToScreen(new Point(0, 0));
+            Point bottomRight = anchor.PointToScreen(new Point(anchor.ActualWidth, anchor.ActualHeight));
+            double minX = Math.Min(topLeft.X, bottomRight.X), maxX = Math.Max(topLeft.X, bottomRight.X);
+            double minY = Math.Min(topLeft.Y, bottomRight.Y), maxY = Math.Max(topLeft.Y, bottomRight.Y);
+            return cursor.X >= minX && cursor.X <= maxX && cursor.Y >= minY && cursor.Y <= maxY;
+        }
+
+        // Popup/ContextMenu close hit-test: when a menu closes BECAUSE its
+        // trigger was clicked, WPF's popup HwndSource capture means the
+        // window's PreviewMouseDown may never see that press. The Closed
+        // handler therefore checks the cursor position directly - if it is
+        // over the anchor that opened the menu, the imminent Click on that
+        // anchor is a dismiss-click and must be suppressed.
+        private bool IsCursorOverAnchor(FrameworkElement? anchor)
+        {
+            if (anchor == null || !anchor.IsVisible) return false;
+            if (anchor.IsMouseOver) return true;
+            if (anchor.ActualWidth <= 0 || anchor.ActualHeight <= 0) return false;
+            var pos = Mouse.GetPosition(anchor);
+            return pos.X >= 0 && pos.X <= anchor.ActualWidth
+                && pos.Y >= 0 && pos.Y <= anchor.ActualHeight;
+        }
+
+        private void NoteMenuClosedOnAnchor(FrameworkElement? anchor)
+        {
+            _lastClosedTicks = Environment.TickCount64;
+            _lastContextMenuClosedTick = Environment.TickCount64; // unconditional, every ContextMenu close
+            if (IsCursorOverAnchor(anchor))
+                _suppressContextMenuReopen = anchor;
+        }
+        private readonly SpeakerIconAnimator _fullPlayerSpeakerAnimator;
     // Shared-element (hero) transition state between the artists grid and the
     // artist detail page, so the reverse animation lands on the same circle.
     private Point _artistTransitionSourcePos;
@@ -64,6 +327,45 @@ namespace MusicPlayer.Views
     private string _albumTransitionArtist = string.Empty;
     private bool _isBackTransitioning;
     private bool _heroTransitionPending;
+    // Set by FullPlayer/bottom-sheet (non-hero) Artist/Album menu actions;
+    // consumed by the CurrentView handler to run the drill-in entrance.
+    private bool _pendingFullPlayerDetailEntrance;
+    private long _fullPlayerEntranceGen;
+    // Playlist hero morph state (card -> PlaylistDetail and back).
+    private bool _playlistHeroEntered;
+    private bool _playlistOpenedFromPopup;
+    private int _playlistHeroId = -1;
+    private FrameworkElement? _playlistHeroSourceTile;
+    private FrameworkElement? _playlistHeroSourceRight;
+    private FrameworkElement? _playlistMorphCard;
+    private Transform? _playlistMorphCardPrevTransform;
+    private Point _playlistMorphCardPrevOrigin;
+    private ScaleTransform? _playlistMorphCardScale;
+    private TranslateTransform? _playlistMorphCardTranslate;
+    private long _playlistHeroGen;
+    private double _playlistMorphFromScaleX = 1;
+    private double _playlistMorphToScaleX = 1;
+    private double _playlistMorphFromRadius = 10;
+    private double _playlistMorphToRadius = 12;
+    private FrameworkElement? _playlistMorphLiveTarget;
+    private Rect _playlistMorphFromRect;
+    private Rect _playlistMorphToRect;
+    private double _playlistMorphDurationMs = 300;
+    private long _playlistMorphTrackingGen;
+    private double _playlistMorphLostAtT = -1;
+    private double _playlistMorphLandDim;
+    private double _playlistMorphLandFraction = 1;
+    private readonly System.Diagnostics.Stopwatch _playlistMorphTrackingWatch = new();
+    // Cached tracking transforms: refreshed only when the target's layout
+    // version changes (sidebar toggle / scroll layout passes), never via
+    // per-frame UpdateLayout/tree walks — see MeasurePlaylistMorphTracked.
+    private GeneralTransform? _morphTrackTransform;
+    private GeneralTransform? _morphViewportTransform;
+    private GeneralTransform? _morphOverlayTransform;
+    private ScrollViewer? _morphViewportScroller;
+    private int _morphLayoutVersion;
+    private int _morphCachedLayoutVersion = -1;
+    private EventHandler? _morphLayoutHandler;
     private bool _artistDetailEnteredViaHero;
     private bool _albumDetailEnteredViaHero;
     // Current navigation generation (see NavGate): every view change mints a new
@@ -77,8 +379,11 @@ namespace MusicPlayer.Views
     private (string Name, Point Pos, Size Size, bool IsAlbum, MusicTrack? Track, bool ArtistViaHero, bool AlbumViaHero)? _stashedArtistHero;
     // Source card temporarily hidden while the reverse hero flies toward it,
     // so the morphing overlay never doubles with the real card underneath.
-    private FrameworkElement? _hiddenReverseCard;
+    private FrameworkElement? _hiddenReverseTargetArt;
+    private readonly List<FrameworkElement> _hiddenReverseCardTexts = new();
+    private System.Windows.Threading.DispatcherTimer? _heroUnblockTimer;
     private FrameworkElement? _hiddenForwardHeroSource;
+    private FrameworkElement? _hiddenForwardHeroText;
 
     private Point _queueDragStart;
     private bool _queuePressActive;
@@ -187,44 +492,46 @@ namespace MusicPlayer.Views
     public MainWindow()
     {
 InitializeComponent();
+       // Clicking a nav Button gives it keyboard focus, which raises
+       // RequestBringIntoView and makes the ScrollViewer jump instantly -
+       // overriding SmoothScrollSidebarTo. Block it at the buttons (the
+       // event target, before ScrollContentPresenter can act); clipped
+       // selections are revealed by the smooth scroll instead.
+       foreach (var navButton in new[] { NavHome, NavSongs, NavFolders, NavPlaylists, NavFavorites, NavRecent, NavEqualizer, NavSoundEffects, NavThemes, NavSleepTimer })
+           navButton.RequestBringIntoView += SidebarNavButton_RequestBringIntoView;
+       AllSongsTabStrip.Tabs = new[] { "Tracks", "Artists", "Albums", "Genres", "Folders" };
+       AllSongsTabStrip.SelectionChanged += AllSongsTabStrip_SelectionChanged;
+       ThemeCategoryTabStrip.SelectionChanged += ThemeCategoryTabStrip_SelectionChanged;
+       ArtistDetailTabStrip.SelectionChanged += ArtistDetailTabStrip_SelectionChanged;
+       ArtistDetailTabStrip.Tabs = new[] { "Tracks 0", "Albums 0" };
+       ThemeCategoryTabStrip.TargetContent = ThemeWallpaperGridHost;
+       ArtistDetailTabStrip.TargetContent = ArtistDetailContentHost;
+       _trackTableViews = new TrackTableView?[]
+       {
+           AllSongsListBox, FavoritesList, RecentPlayList, RecentAddList, MostPlayedList,
+           ArtistDetailList, FolderDetailList, AlbumDetailListBox, AlbumMusicList, PlaylistDetailList, GenreDetailList
+       };
+   _miniPlayerSpeakerAnimator = new SpeakerIconAnimator(MiniSpeakerBodyPath, MiniSpeakerWave1Path, MiniSpeakerWave2Path, MiniSpeakerMutePath);
+   _fullPlayerSpeakerAnimator = new SpeakerIconAnimator(FullPlayerSpeakerBodyPath, FullPlayerSpeakerWave1Path, FullPlayerSpeakerWave2Path, FullPlayerSpeakerMutePath);
+   SpeedPitchPopup.Placement = PlacementMode.Custom;
+   SpeedPitchPopup.CustomPopupPlacementCallback = SpeedPitchPopup_CustomPlacementCallback;
+   SpeedPitchPopup.Closed += (_, _) =>
+   {
+       _speedPitchPopupLastClosedUtc = DateTime.UtcNow;
+       NoteMenuClosedOnAnchor(SpeedPitchPopup.PlacementTarget as FrameworkElement);
+       DetachSpeedPitchOutsideClick();
+   };
+   PreviewMouseLeftButtonDown += ActionFlyout_PreviewMouseLeftButtonDown;
+   PreviewMouseRightButtonDown += ActionFlyout_PreviewMouseRightButtonDown;
+   EventManager.RegisterClassHandler(typeof(ContextMenu), ContextMenu.ClosedEvent, new RoutedEventHandler(OnAnyContextMenuClosed), true);
+   EventManager.RegisterClassHandler(typeof(ButtonBase), ButtonBase.ClickEvent, new RoutedEventHandler(OnAnyButtonClickPreviewGuard), true);
    MusicPlayer.Diagnostics.ScrollProbe.Attach(this);
    MusicPlayer.Diagnostics.FpsTelemetry.Start();
    Closed += (_, _) => MusicPlayer.Diagnostics.FpsTelemetry.Stop();
-   SourceInitialized += OnWindowSourceInitialized;
    SmoothScrollHelper.Initialize();
    DataContextChanged += OnDataContextChanged;
    Loaded += OnWindowLoaded;
    Deactivated += OnWindowDeactivated;
-// Keeps the table headers' column separators aligned with the row separators,
-// which sit inside each list's scrollbar gutter.
-    _songsSync.List = AllSongsListBox;
-    _songsSync.Header = SongsHeaderGrid;
-    _songsSync.Access = new ColumnAccess { State = SongsTable, LegacyProps = SongsColProps, Owner = this };
-    _albumSync.List = AlbumDetailListBox;
-    _albumSync.Header = AlbumHeaderGrid;
-    _albumSync.Access = new ColumnAccess { State = AlbumTable, LegacyProps = AlbumColProps, Owner = this };
-    // The nine converted tables share the same rule, so their headers follow their
-    // rows into the scrollbar gutter as well.
-    RegisterSharedSync(RecentPlayHeader, RecentPlayList, RecentPlayTable);
-    RegisterSharedSync(RecentAddHeader, RecentAddList, RecentAddTable);
-    RegisterSharedSync(MostPlayedHeader, MostPlayedList, MostPlayedTable);
-    RegisterSharedSync(FavoritesHeader, FavoritesList, FavoritesTable);
-    RegisterSharedSync(ArtistDetailHeader, ArtistDetailList, ArtistDetailTable);
-    RegisterSharedSync(FolderDetailHeader, FolderDetailList, FolderDetailTable);
-    RegisterSharedSync(AlbumMusicHeader, AlbumMusicList, AlbumMusicTable);
-    RegisterSharedSync(PlaylistDetailHeader, PlaylistDetailList, PlaylistDetailTable);
-    RegisterSharedSync(GenreDetailHeader, GenreDetailList, GenreDetailTable);
-    if (FindVisualChild<ScrollViewer>(AllSongsListBox) is ScrollViewer songsScroller)
-        songsScroller.ScrollChanged += SongsScroller_ScrollChanged;
-    // The lists' visual trees are not built yet in the constructor, and a page is
-    // only realised once it is opened, so re-sync after every layout trigger.
-    AllSongsListBox.SizeChanged += (_, _) => UpdateTracksScrollbarInset();
-    AllSongsListBox.Loaded += (_, _) => UpdateTracksScrollbarInset();
-    AllSongsListBox.IsVisibleChanged += (_, _) => UpdateTracksScrollbarInset();
-    AlbumDetailListBox.SizeChanged += (_, _) => UpdateTracksScrollbarInset();
-    AlbumDetailListBox.Loaded += (_, _) => UpdateTracksScrollbarInset();
-    AlbumDetailListBox.IsVisibleChanged += (_, _) => UpdateTracksScrollbarInset();
-    SizeChanged += (_, _) => UpdateTracksScrollbarInset();
 
         Activated += OnWindowActivated;
         StateChanged += OnWindowStateChanged;
@@ -239,6 +546,42 @@ InitializeComponent();
         PreviewMouseDown += (_, _) => SmoothScrollHelper.MarkInteraction();
         PreviewMouseDown += Window_PreviewMouseDown;
         PreviewKeyDown   += (_, _) => SmoothScrollHelper.MarkInteraction();
+        PreviewKeyDown   += (_, e) =>
+        {
+            if (e.Key == Key.Escape && PlaylistAddSongsOverlay.Visibility == Visibility.Visible)
+            {
+                e.Handled = true;
+                HidePlaylistAddSongsOverlay();
+            }
+            else if (e.Key == Key.Escape && ActionFlyoutLayer.Visibility == Visibility.Visible)
+            {
+                e.Handled = true;
+                CloseActionFlyout();
+            }
+            else if (e.Key == Key.Escape && SpeedPitchPopup.IsOpen)
+            {
+                e.Handled = true;
+                CloseSpeedPitchPopupImmediate();
+            }
+            else if (e.Key == Key.Escape && ViewModel?.ShowLrcEditOverlay == true)
+            {
+                // Same cancel path as the card's Cancel / close buttons.
+                e.Handled = true;
+                ViewModel.CancelLrcEditCommand.Execute(null);
+            }
+            else if (e.Key == Key.Escape
+                     && Keyboard.FocusedElement is TextBox { Name: var focusedName }
+                     && focusedName.EndsWith("SearchBox", StringComparison.Ordinal))
+            {
+                // Escape clears the query; an empty query restores the full list.
+                e.Handled = true;
+                if (ViewModel != null)
+                {
+                    ViewModel.SearchQuery = string.Empty;
+                    ViewModel.SearchResults.Clear();
+                }
+            }
+        };
 
         // Debounce the marquee re-measure on resize: Start*Marquee calls UpdateLayout(),
         // a synchronous full-tree layout pass. Running that on every SizeChanged event
@@ -253,10 +596,11 @@ InitializeComponent();
             StartMiniTitleMarquee();
             StartFpTitleMarquee();
         };
+        AttachGridTransitions();
         SizeChanged += (_, _) =>
         {
             _resizeMarqueeTimer.Stop();
-            if (!_isInSizeMove)
+            if (!_isInSizeMove && !_sidebarAnimInProgress)
             {
                 _resizeMarqueeTimer.Start();
                 MarkGlassBackdropDirty();
@@ -284,18 +628,36 @@ InitializeComponent();
         {
             oldVm.PropertyChanged -= OnViewModelPropertyChanged;
             oldVm.PropertyChanged -= OnBackgroundPropertyChanged;
+            oldVm.Toasts.CollectionChanged -= Toasts_CollectionChanged;
+            ClearToastPills();
             oldVm.WallpaperSettingsCommitted -= OnWallpaperSettingsCommitted;
             oldVm.Queue.CollectionChanged -= OnQueueCollectionChanged;
+            oldVm.WallpaperCategories.CollectionChanged -= OnWallpaperCategoriesChanged;
             oldVm.ScrollToCurrentTrackRequested -= OnScrollToCurrentTrackRequested;
+            oldVm.AddToPlaylistRequested -= ShowAddToPlaylistModal;
+            oldVm.AddToPlaylistCompleted -= HideAddToPlaylistModal;
+            oldVm.Playlists.CollectionChanged -= AddToPlaylistPlaylistsChanged;
         }
         if (e.NewValue is MainViewModel newVm)
         {
             ViewModel = newVm;
+            SynchronizeHeaderTabs(newVm);
+            UpdateAdaptiveHeaderLayout();
             Converters.ArtistImageConverter.SharedViewModel = newVm;
             newVm.PropertyChanged += OnViewModelPropertyChanged;
+            _miniPlayerSpeakerAnimator.Update(newVm.Volume, animate: false);
+            UpdateSpeedPitchTriggerLabels();
+            _fullPlayerSpeakerAnimator.Update(newVm.Volume, animate: false);
             newVm.Queue.CollectionChanged += OnQueueCollectionChanged;
+            newVm.WallpaperCategories.CollectionChanged += OnWallpaperCategoriesChanged;
             newVm.ScrollToCurrentTrackRequested += OnScrollToCurrentTrackRequested;
+            newVm.AddToPlaylistRequested += ShowAddToPlaylistModal;
+            newVm.AddToPlaylistCompleted += HideAddToPlaylistModal;
+            newVm.Playlists.CollectionChanged += AddToPlaylistPlaylistsChanged;
             newVm.PropertyChanged += OnBackgroundPropertyChanged;
+            newVm.Toasts.CollectionChanged += Toasts_CollectionChanged;
+            for (int toastIndex = 0; toastIndex < newVm.Toasts.Count; toastIndex++)
+                ShowToastPill(newVm.Toasts[toastIndex], toastIndex);
             newVm.WallpaperSettingsCommitted += OnWallpaperSettingsCommitted;
             if (!newVm.IsInitializing && LoadingOverlay != null && _initialWallpaperReady)
             {
@@ -306,9 +668,29 @@ InitializeComponent();
                 _bgDirty = true;
                 _glassDirty = true;
                 EnsureBlurCache();
+                UpdateAdaptiveSliderContrast();
+                UpdateAdaptiveTableSurface();
             });
             RestoreWindowState();
         }
+    }
+
+    /// <summary>Publishes k for the adaptive table surfaces: the wallpaper
+    /// alpha drives it while a wallpaper is active; otherwise k = 0 keeps
+    /// the native table look untouched.</summary>
+    private void UpdateAdaptiveTableSurface(double? previewAlpha = null)
+    {
+        if (ViewModel is not { } vm)
+        {
+            Views.Controls.AdaptiveTableSurface.Update(0, false);
+            return;
+        }
+        // A wallpaper is rendered behind the UI whenever one is selected;
+        // without one, k stays 0 (native contrast).
+        bool isWallpaperTheme = !string.IsNullOrEmpty(vm.BackgroundImagePath);
+        // While the Theme Editor slider moves, its preview value is the live
+        // one; otherwise the committed WallpaperAlpha (both 0..255).
+        Views.Controls.AdaptiveTableSurface.Update(previewAlpha ?? vm.WallpaperAlpha, isWallpaperTheme);
     }
 
     private void OnWallpaperSettingsCommitted(object? sender, EventArgs e)
@@ -328,6 +710,12 @@ InitializeComponent();
 
     private void OnBackgroundPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => OnBackgroundPropertyChanged(sender, e)));
+            return;
+        }
+
         if (ViewModel?.IsThemeCommitting == true)
         {
             // Coalesce: single apply handled by WallpaperSettingsCommitted.
@@ -348,9 +736,21 @@ InitializeComponent();
             _blurApplyRequestTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             LogHelper.LogInfo("[WallpaperPerf] ApplyRequested");
             RebuildBlurCache();
+            // The TopBar/Sidebar glass surfaces sample the same live pipeline:
+            // refresh them in the same pass (blur is part of the glass cache
+            // key) instead of leaving the stale snapshot until a wallpaper
+            // change, resize, or restart.
+            _glassDirty = true;
+            RebuildGlassBackdropCache();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.ThemeEditAlpha))
+        {
+            // Theme Editor slider drag: live k preview, same 0..255 range.
+            UpdateAdaptiveTableSurface(ViewModel?.ThemeEditAlpha);
         }
         else if (e.PropertyName == nameof(MainViewModel.WallpaperAlpha))
         {
+            UpdateAdaptiveTableSurface();
             _ = ApplyWallpaperAlphaToBackgroundAsync();
             if (Dispatcher.CheckAccess())
             {
@@ -375,6 +775,7 @@ InitializeComponent();
 
     private void Window_LocationChanged(object? sender, EventArgs e)
     {
+        CloseSpeedPitchPopupImmediate();
         var dpi = VisualTreeHelper.GetDpi(this);
         if (Math.Abs(dpi.DpiScaleX - _glassCacheDpiX) > 0.001 ||
             Math.Abs(dpi.DpiScaleY - _glassCacheDpiY) > 0.001)
@@ -387,21 +788,20 @@ InitializeComponent();
     private System.Windows.Threading.DispatcherTimer? _bgBlurTimer;
     private bool _glassDirty;
     private bool _initialWallpaperReady;
-    private bool _glassRebuildInProgress;
-    private bool _glassRebuildQueued;
     private bool _startupPresentationCompleted;
     private ImageSource? _glassWallpaperSource;
     private ImageSource? _glassCacheSource;
     private ImageSource? _wallpaperDisplaySource;
     private BitmapSource? _glassBackdropCache;
-    private ImageBrush? _headerGlassBrush;
-    private ImageBrush? _sidebarGlassBrush;
-    private ImageBrush? _brandGlassBrush;
+    private VisualBrush? _headerGlassBrush;
+    private VisualBrush? _sidebarGlassBrush;
+    private VisualBrush? _brandGlassBrush;
     private double _glassCacheWidth;
     private double _glassCacheHeight;
     private double _glassCacheDpiX;
     private double _glassCacheDpiY;
     private double _glassCacheAlpha = double.NaN;
+    private double _glassCacheBlur = double.NaN;
     private long _wallpaperAlphaApplyGeneration;
 
     private bool _isInSizeMove;
@@ -445,17 +845,31 @@ InitializeComponent();
         _bgBlurTimer.Start();
     }
 
-    private void SetWallpaperSources(ImageSource displaySource, ImageSource glassSource)
+    private void SetWallpaperSources(ImageSource displaySource, ImageSource glassSource, double wallpaperLuminance = 0.58)
     {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => SetWallpaperSources(displaySource, glassSource, wallpaperLuminance)));
+            return;
+        }
+
         _wallpaperDisplaySource = displaySource;
+        _wallpaperLuminance = wallpaperLuminance;
+        UpdateAdaptiveSliderContrast();
         if (BackgroundImage != null && BackgroundImage.Source == null)
         {
             BackgroundImage.Source = displaySource;
         }
         _ = ApplyWallpaperAlphaToBackgroundAsync();
-        if (!ReferenceEquals(_glassWallpaperSource, glassSource))
+        // Always re-evaluate the glass surfaces here: a blur/alpha-only
+        // rebuild reuses the same decoded wallpaper instance (decode cache
+        // hit), so gating on a reference change would skip exactly those
+        // updates and leave the TopBar/Sidebar showing the stale glass
+        // snapshot. RebuildGlassBackdropCache self-gates on its validity key
+        // (source / size / DPI / alpha / blur), so this stays a no-op when
+        // nothing relevant changed.
+        _glassWallpaperSource = glassSource;
         {
-            _glassWallpaperSource = glassSource;
             // Synchronize the glass surfaces with the new wallpaper source right
             // away instead of waiting for the 200ms debounce, so no stale glass
             // remains over the new background. Heavy decode stays off-thread;
@@ -546,150 +960,36 @@ InitializeComponent();
             return;
         }
 
-        if (_glassWallpaperSource == null || RootBorder == null ||
-            RootBorder.ActualWidth < 10 || RootBorder.ActualHeight < 10)
+        if (RootBorder == null || BackgroundImage == null)
         {
             SidebarPerfProbe.EndGlassRebuild(probeStart, actual: false, skipped: true);
             return;
         }
 
+        // Live GPU path: the TopBar/Sidebar surfaces sample the BackgroundImage
+        // element directly through a VisualBrush (see UpdateGlassSurfaceBrush),
+        // so they repaint in the exact same frame the main canvas swaps its
+        // blurred/alpha-composited source — no off-thread RenderTargetBitmap
+        // render and no debounce. A "rebuild" here only re-points the brush
+        // viewboxes at current bounds and refreshes the validity fields the
+        // dirty-checks in the alpha/wallpaper handlers consult.
+        if (BackgroundImage.Source is BitmapSource bitmap)
+            _glassBackdropCache = bitmap;
+        _glassCacheSource = _glassWallpaperSource;
         var dpi = VisualTreeHelper.GetDpi(this);
-        double width = RootBorder.ActualWidth;
-        double height = RootBorder.ActualHeight;
-        double alpha = ViewModel?.WallpaperAlphaOpacity ?? 0;
-        if (_glassBackdropCache != null &&
-            ReferenceEquals(_glassCacheSource, _glassWallpaperSource) &&
-            Math.Abs(_glassCacheWidth - width) < 0.1 &&
-            Math.Abs(_glassCacheHeight - height) < 0.1 &&
-            Math.Abs(_glassCacheDpiX - dpi.DpiScaleX) < 0.001 &&
-            Math.Abs(_glassCacheDpiY - dpi.DpiScaleY) < 0.001 &&
-            Math.Abs(_glassCacheAlpha - alpha) < 0.001)
-        {
-            UpdateGlassSurfaceBrushes();
-            SidebarPerfProbe.EndGlassRebuild(probeStart, actual: false, skipped: true);
-            return;
-        }
-
-        if (_glassRebuildInProgress)
-        {
-            _glassRebuildQueued = true;
-            SidebarPerfProbe.EndGlassRebuild(probeStart, actual: false, skipped: true);
-            return;
-        }
-        _glassRebuildInProgress = true;
-
-        const double baseRenderScale = 0.5;
-        const double maxSamplePixels = 1600.0;
-        double srcLong = Math.Max(width * dpi.DpiScaleX, height * dpi.DpiScaleY);
-        double renderScale = srcLong > 0
-            ? Math.Min(baseRenderScale, maxSamplePixels / srcLong)
-            : baseRenderScale;
-        int pixelWidth = Math.Max(1, (int)Math.Ceiling(width * dpi.DpiScaleX * renderScale));
-        int pixelHeight = Math.Max(1, (int)Math.Ceiling(height * dpi.DpiScaleY * renderScale));
-        double renderDpiX = 96 * dpi.DpiScaleX;
-        double renderDpiY = 96 * dpi.DpiScaleY;
-        double renderWidth = pixelWidth * 96 / renderDpiX;
-        double renderHeight = pixelHeight * 96 / renderDpiY;
-        const double glassBlurScreenDips = 10.0;
-        double glassBlurRadius = Math.Max(1.0, glassBlurScreenDips * renderScale);
-
-        var source = _glassWallpaperSource;
-        long gen = _bgGen;
-        double w = width, h = height;
-        double a = alpha;
-        double dsx = dpi.DpiScaleX, dsy = dpi.DpiScaleY;
-
-        var worker = new System.Threading.Thread(() =>
-        {
-            long workerStart = SidebarPerfProbe.BeginGlassRebuildWorker();
-            BitmapSource? rendered = null;
-            try
-            {
-                rendered = RenderBlurredWallpaper(
-                    source!, pixelWidth, pixelHeight, renderDpiX, renderDpiY,
-                    renderWidth, renderHeight, a, glassBlurRadius);
-            }
-            catch (Exception ex)
-            {
-                LogHelper.LogError("[Glass] background sampling failed", ex);
-            }
-            SidebarPerfProbe.EndGlassRebuildWorker(workerStart);
-
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                long applyStart = SidebarPerfProbe.BeginGlassRebuildApply();
-                if (gen == _bgGen && rendered != null)
-                {
-                    _glassBackdropCache = rendered;
-                    _glassCacheSource = _glassWallpaperSource;
-                    _glassCacheWidth = w;
-                    _glassCacheHeight = h;
-                    _glassCacheDpiX = dsx;
-                    _glassCacheDpiY = dsy;
-                    _glassCacheAlpha = a;
-                    UpdateGlassSurfaceBrushes();
-                }
-                SidebarPerfProbe.EndGlassRebuildApply(applyStart);
-                _glassRebuildInProgress = false;
-                if (_glassRebuildQueued)
-                {
-                    _glassRebuildQueued = false;
-                    RebuildGlassBackdropCache();
-                }
-            }));
-        });
-        worker.SetApartmentState(System.Threading.ApartmentState.STA);
-        worker.Start();
+        _glassCacheWidth = RootBorder.ActualWidth;
+        _glassCacheHeight = RootBorder.ActualHeight;
+        _glassCacheDpiX = dpi.DpiScaleX;
+        _glassCacheDpiY = dpi.DpiScaleY;
+        _glassCacheAlpha = ViewModel?.WallpaperAlphaOpacity ?? 0;
+        _glassCacheBlur = ViewModel?.WallpaperBlur ?? 0;
+        UpdateGlassSurfaceBrushes();
         SidebarPerfProbe.EndGlassRebuild(probeStart, actual: true, skipped: false);
-    }
-
-    /// <summary>
-    /// Renders and blurs the wallpaper (plus the global alpha scrim) into a
-    /// frozen bitmap that stays wallpaper-driven. Must run on the UI thread
-    /// (RenderTargetBitmap affinity).
-    /// </summary>
-    private BitmapSource RenderBlurredWallpaper(
-        ImageSource wallpaperSource,
-        int pixelWidth, int pixelHeight,
-        double renderDpiX, double renderDpiY,
-        double renderWidth, double renderHeight,
-        double alpha, double blurRadius)
-    {
-        var target = new RenderTargetBitmap(pixelWidth, pixelHeight, renderDpiX, renderDpiY, PixelFormats.Pbgra32);
-        var visual = new DrawingVisual();
-        using (var context = visual.RenderOpen())
-        {
-            var wallpaper = new ImageBrush(wallpaperSource) { Stretch = Stretch.UniformToFill };
-            context.DrawRectangle(wallpaper, null, new Rect(0, 0, renderWidth, renderHeight));
-            context.DrawRectangle(new SolidColorBrush(Colors.Black) { Opacity = alpha }, null, new Rect(0, 0, renderWidth, renderHeight));
-        }
-        target.Render(visual);
-        target.Freeze();
-
-        var blurVisual = new Image
-        {
-            Source = target,
-            Stretch = Stretch.Fill,
-            Effect = new BlurEffect
-            {
-                // Baked once into a frozen bitmap, so spend the quality pass here.
-                Radius = blurRadius,
-                RenderingBias = RenderingBias.Quality
-            }
-        };
-        blurVisual.Measure(new Size(renderWidth, renderHeight));
-        blurVisual.Arrange(new Rect(0, 0, renderWidth, renderHeight));
-
-        var blurred = new RenderTargetBitmap(pixelWidth, pixelHeight, renderDpiX, renderDpiY, PixelFormats.Pbgra32);
-        blurred.Render(blurVisual);
-        SidebarPerfProbe.RecordRenderTargetPasses(2);
-        blurred.Freeze();
-        return blurred;
     }
 
     private void UpdateGlassSurfaceBrushes()
     {
-        if (_glassBackdropCache == null || RootBorder == null ||
+        if (RootBorder == null ||
             RootBorder.ActualWidth <= 0 || RootBorder.ActualHeight <= 0)
         {
             return;
@@ -700,9 +1000,9 @@ InitializeComponent();
         UpdateGlassSurfaceBrush(SidebarBrandGlass, ref _brandGlassBrush);
     }
 
-    private void UpdateGlassSurfaceBrush(Border? surface, ref ImageBrush? brush)
+    private void UpdateGlassSurfaceBrush(Border? surface, ref VisualBrush? brush)
     {
-        if (surface == null || !surface.IsLoaded || RootBorder == null || _glassBackdropCache == null) return;
+        if (surface == null || !surface.IsLoaded || RootBorder == null || BackgroundImage == null) return;
 
         string probeSurface = ReferenceEquals(surface, HeaderGlassSurface) ? "header"
             : ReferenceEquals(surface, SidebarBorder) ? "sidebar"
@@ -710,8 +1010,17 @@ InitializeComponent();
         long probeStart = SidebarPerfProbe.BeginSurfaceUpdate(probeSurface);
         long setupStart = probeStart != 0 ? Stopwatch.GetTimestamp() : 0;
 
-        brush ??= new ImageBrush
+        // Live VisualBrush sampling the main wallpaper element: the brush
+        // repaints whenever BackgroundImage repaints (blur/alpha/wallpaper
+        // swap), so TopBar/Sidebar update on the exact same GPU frame as the
+        // main canvas with zero debounce and no off-thread render pass.
+        // ViewboxUnits=Absolute + Viewport relative to bounds maps the sampled
+        // sub-rect (in BackgroundImage local coordinates, which coincide with
+        // RootBorder coordinates) onto the full surface.
+        bool imageAssigned = false;
+        brush ??= new VisualBrush
         {
+            Visual = BackgroundImage,
             Stretch = Stretch.Fill,
             TileMode = TileMode.None,
             ViewboxUnits = BrushMappingMode.Absolute,
@@ -719,29 +1028,23 @@ InitializeComponent();
             Viewport = new Rect(0, 0, 1, 1)
         };
         if (!ReferenceEquals(surface.Background, brush))
-            surface.Background = brush;
-
-        long imageStart = probeStart != 0 ? Stopwatch.GetTimestamp() : 0;
-        bool imageAssigned = false;
-        if (!ReferenceEquals(brush.ImageSource, _glassBackdropCache))
         {
-            brush.ImageSource = _glassBackdropCache;
+            surface.Background = brush;
             imageAssigned = true;
         }
-        long imageTicks = imageStart != 0 ? Stopwatch.GetTimestamp() - imageStart : 0;
-        long setupTicks = (setupStart != 0 && imageStart != 0) ? imageStart - setupStart : 0;
+
+        long imageTicks = 0;
+        long setupTicks = setupStart != 0 ? Stopwatch.GetTimestamp() - setupStart : 0;
 
         long transformStart = probeStart != 0 ? Stopwatch.GetTimestamp() : 0;
         var origin = surface.TransformToAncestor(RootBorder).Transform(new Point(0, 0));
         long transformTicks = transformStart != 0 ? Stopwatch.GetTimestamp() - transformStart : 0;
 
-        double scaleX = _glassBackdropCache.Width / RootBorder.ActualWidth;
-        double scaleY = _glassBackdropCache.Height / RootBorder.ActualHeight;
         var viewbox = new Rect(
-            origin.X * scaleX,
-            origin.Y * scaleY,
-            surface.ActualWidth * scaleX,
-            surface.ActualHeight * scaleY);
+            origin.X,
+            origin.Y,
+            surface.ActualWidth,
+            surface.ActualHeight);
 
         bool viewboxSet = false;
         bool viewboxChanged = false;
@@ -768,7 +1071,7 @@ InitializeComponent();
 
     private void SidebarGlassSurface_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_isInSizeMove) return;
+        if (_isInSizeMove || _sidebarAnimInProgress) return;
         // Refresh the glass sample mapping whenever the sidebar (or the surfaces sharing
         // this pipeline) resizes — INCLUDING while the drawer width animation is running.
         // UpdateGlassSurfaceBrush only sets brush Viewbox/Background properties (no layout
@@ -994,6 +1297,11 @@ InitializeComponent();
                 }
                 LogHelper.LogInfo($"[Wallpaper] decode ready: queueMs={queueMs} {kindCopy} {(decoded != null ? $"{decoded.PixelWidth}x{decoded.PixelHeight}" : "null")}");
                 BitmapImage? finalDecoded = decoded;
+                // Decoded bitmap instances are frozen, so pixel access is safe on this worker.
+                // Carry only the resulting scalar across to the UI dispatcher.
+                double finalLuminance = finalDecoded is null
+                    ? 0.58
+                    : AdaptiveSliderContrast.EstimateLuminance(finalDecoded);
                 string finalKind = kindCopy;
                 if (token.IsCancellationRequested) return;
                 System.Windows.Threading.DispatcherOperation? finalDecodeOp = null;
@@ -1027,7 +1335,7 @@ InitializeComponent();
                     if (!wantBlur)
                     {
                         if (targetItem != null) targetItem.LoadProgress = 90;
-                        SetWallpaperSources(finalDecoded, finalDecoded);
+                        SetWallpaperSources(finalDecoded, finalDecoded, finalLuminance);
                         if (targetItem != null)
                         {
                             targetItem.LoadProgress = 100;
@@ -1043,7 +1351,7 @@ InitializeComponent();
                         // Not laid out yet — show the sharp original now; defer blur until
                         // dimensions become valid, with a bounded retry (no hang).
                         if (targetItem != null) targetItem.LoadProgress = 90;
-                        SetWallpaperSources(finalDecoded, finalDecoded);
+                        SetWallpaperSources(finalDecoded, finalDecoded, finalLuminance);
                         if (targetItem != null)
                         {
                             targetItem.LoadProgress = 100;
@@ -1135,7 +1443,7 @@ InitializeComponent();
                         if (BlurResultCache.TryGet(blurKey, out var cachedBlur2) && cachedBlur2 != null)
                         {
                             if (targetItem != null) targetItem.LoadProgress = 85;
-                            SetWallpaperSources(cachedBlur2, finalDecoded);
+                            SetWallpaperSources(cachedBlur2, finalDecoded, finalLuminance);
                             if (targetItem != null)
                             {
                                 targetItem.LoadProgress = 100;
@@ -1148,7 +1456,7 @@ InitializeComponent();
                         if (TryGetPreparedBlur(preparedKey, out var cachedBlur) && cachedBlur != null)
                         {
                             if (targetItem != null) targetItem.LoadProgress = 85;
-                            SetWallpaperSources(cachedBlur, finalDecoded);
+                            SetWallpaperSources(cachedBlur, finalDecoded, finalLuminance);
                             if (targetItem != null)
                             {
                                 targetItem.LoadProgress = 100;
@@ -1231,7 +1539,7 @@ InitializeComponent();
                                 if (result != null)
                                 {
                                     if (targetItem != null) targetItem.LoadProgress = 90;
-                                    SetWallpaperSources(result, finalDecoded);
+                                    SetWallpaperSources(result, finalDecoded, finalLuminance);
                                     if (targetItem != null)
                                     {
                                         targetItem.LoadProgress = 100;
@@ -1243,7 +1551,7 @@ InitializeComponent();
                                 else
                                 {
                                     if (targetItem != null) targetItem.LoadProgress = 90;
-                                    SetWallpaperSources(finalDecoded, finalDecoded);
+                                    SetWallpaperSources(finalDecoded, finalDecoded, finalLuminance);
                                     if (targetItem != null)
                                     {
                                         targetItem.LoadProgress = 100;
@@ -1273,7 +1581,7 @@ InitializeComponent();
                             blurExOp = Dispatcher.BeginInvoke(new Action(() =>
                         {
                             if (gen != _bgGen) return;
-                            SetWallpaperSources(finalDecoded, finalDecoded);
+                            SetWallpaperSources(finalDecoded, finalDecoded, finalLuminance);
                             if (targetItem != null)
                             {
                                 targetItem.HasLoadError = true;
@@ -1587,25 +1895,31 @@ InitializeComponent();
 
     private const double MarqueePauseMs = 2000; // PauseTicks(125) @16ms
 
-    private const double NativeCaptionButtonRegionWidth = 140;
-    private const double NativeCaptionHeight = 42;
-
-    private void OnWindowSourceInitialized(object? sender, EventArgs e)
+    // Custom caption buttons wired to SystemCommands (WindowChrome provides the
+    // drag band; the buttons are IsHitTestVisibleInChrome).
+    private void CaptionMinimize_Click(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
+    private void CaptionMaximizeRestore_Click(object sender, RoutedEventArgs e)
     {
-        // Keep WPF's native WindowChrome (UseAeroCaptionButtons="False") instead of
-        // AppWindow.TitleBar.ExtendsContentIntoTitleBar: AppWindow's DComp titlebar
-        // desyncs from WPF's D3D9 HwndSource during resize/maximize/restore and
-        // leaves black DWM surfaces and ghost frames.
-        _appWindow = null;
-        _usesAppWindowTitleBar = false;
-        UpdateNativeCaptionButtonCutout();
+        if (WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(this);
+        else SystemCommands.MaximizeWindow(this);
     }
+    private void CaptionClose_Click(object sender, RoutedEventArgs e) => SystemCommands.CloseWindow(this);
+
+
 
     private void RootBorder_Loaded(object sender, RoutedEventArgs e)
     {
         UpdateNativeCaptionButtonCutout();
         MarkGlassBackdropDirty();
         UpdateGlassSurfaceBrushes();
+    }
+
+    private void UpdateNativeCaptionButtonCutout()
+    {
+        if (RootBorder == null) return;
+        RootBorder.Clip = null;
+        if (WallpaperBackdropGrid != null) WallpaperBackdropGrid.Clip = null;
+        if (HeaderGlassLayer != null) HeaderGlassLayer.Clip = null;
     }
 
     private void TryCompleteStartupPresentation()
@@ -1635,108 +1949,24 @@ InitializeComponent();
 
     private void RootBorder_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_isInSizeMove) return;
+        if (_isInSizeMove || _sidebarAnimInProgress) return;
         UpdateNativeCaptionButtonCutout();
         MarkGlassBackdropDirty();
         UpdateGlassSurfaceBrushes();
-    }
-
-    private void UpdateNativeCaptionButtonCutout()
-    {
-        if (RootBorder == null) return;
-        RootBorder.Clip = null;
-        if (WallpaperBackdropGrid != null) WallpaperBackdropGrid.Clip = null;
-        if (HeaderGlassLayer != null) HeaderGlassLayer.Clip = null;
-    }
-
-    private void CaptionMinimize_Click(object sender, RoutedEventArgs e)
-        => SystemCommands.MinimizeWindow(this);
-
-    private void CaptionMaximizeRestore_Click(object sender, RoutedEventArgs e)
-    {
-        if (WindowState == WindowState.Maximized)
-            SystemCommands.RestoreWindow(this);
-        else
-            SystemCommands.MaximizeWindow(this);
-    }
-
-    private void CaptionClose_Click(object sender, RoutedEventArgs e)
-        => SystemCommands.CloseWindow(this);
-
-    private void UpdateAppWindowTitleBarDragRegions()
-    {
-        if (!_usesAppWindowTitleBar || _appWindow == null || ActualWidth <= 0)
-            return;
-
-        var dpi = VisualTreeHelper.GetDpi(this);
-        var scaleX = dpi.DpiScaleX;
-        var scaleY = dpi.DpiScaleY;
-        var clientWidth = (int)Math.Ceiling(ActualWidth * scaleX);
-        var captionHeight = (int)Math.Ceiling(NativeCaptionHeight * scaleY);
-
-        var isFullPlayerOpen = ViewModel?.ShowFullPlayer == true;
-        
-        // Calculate the clear zone for the left side (sidebar + brand button + back button area).
-        // Sidebar column is 50 DIPs collapsed, 230 DIPs expanded (+14 DIPs margins = 64 / 244 DIPs).
-        // Back button is located at column offset + 24 DIPs margin, with 36 DIPs width.
-        // We ALWAYS reserve at least sidebarColumnWidth + 24.0 + 36.0 + 20.0 DIPs (~144 DIPs collapsed, ~324 DIPs expanded)
-        // so that the Back button is 100% in client area and NEVER intercepted by TitleBar drag.
-        bool isDrawerOpen = ViewModel?.IsDrawerOpen == true;
-        double sidebarWidth = isDrawerOpen ? 230.0 : Math.Max(SidebarBorder?.ActualWidth ?? 50.0, SidebarBrandButton?.ActualWidth ?? 50.0);
-        double sidebarColumnWidth = sidebarWidth + 14.0; // 8 left + 6 right margin
-        double leftClearDip = sidebarColumnWidth + 24.0 + 36.0 + 20.0;
-
-        var leftInteractiveWidth = (int)Math.Ceiling(leftClearDip * scaleX);
-        var rightReservedWidth = (int)Math.Ceiling((isFullPlayerOpen ? 200 : NativeCaptionButtonRegionWidth) * scaleX);
-        var dragWidth = Math.Max(0, clientWidth - leftInteractiveWidth - rightReservedWidth);
-
-        if (_appWindow?.TitleBar != null)
-        {
-            try
-            {
-                _appWindow.TitleBar.SetDragRectangles(
-                [
-                    new Windows.Graphics.RectInt32(leftInteractiveWidth, 0, dragWidth, captionHeight)
-                ]);
-            }
-            catch (Exception ex)
-            {
-                LogHelper.LogError("SetDragRectangles", ex);
-            }
-        }
+        UpdateHeroOverlayClip();
+        CloseActionFlyout();
+        CloseSpeedPitchPopupImmediate();
+        if (AddToPlaylistPopup.IsOpen || _isClosingPlaylistPopup)
+            CancelPlaylistPopupCloseAnimation();
     }
 
     private void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
-        if (SidebarBackButton != null)
-        {
-            SidebarBackButton.IsVisibleChanged += (_, _) => Dispatcher.BeginInvoke(UpdateAppWindowTitleBarDragRegions);
-        }
-        if (ViewModel != null)
-        {
-            ViewModel.PropertyChanged += (_, e2) =>
-            {
-                if (e2.PropertyName == nameof(MainViewModel.IsDrawerOpen) ||
-                    e2.PropertyName == nameof(MainViewModel.CurrentView) ||
-                    e2.PropertyName == nameof(MainViewModel.CanNavigateBack))
-                    Dispatcher.BeginInvoke(UpdateAppWindowTitleBarDragRegions);
-            };
-        }
         var hwnd = new WindowInteropHelper(this).Handle;
         try
         {
-            if (!_usesAppWindowTitleBar)
-            {
-                bool supportsCaptionColor = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
-                int darkMode = supportsCaptionColor ? 1 : 0;
-                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
-
-                if (supportsCaptionColor)
-                {
-                    int captionColor = 0x007A9F0D; // COLORREF for RGB(13, 159, 122)
-                    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColor, sizeof(int));
-                }
-            }
+            int darkMode = 1;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
         }
         catch { }
 
@@ -1760,7 +1990,12 @@ InitializeComponent();
         if (App.ServiceProvider != null)
             InitializeServices(hwnd);
 
-        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () => { StartMiniTitleMarquee(); StartFpTitleMarquee(); });
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () =>
+        {
+            StartMiniTitleMarquee();
+            StartFpTitleMarquee();
+            UpdateSidebarSelectionIndicator(animate: false);
+        });
 
 
         // Auto-start scroll diagnostics for perf testing
@@ -1837,8 +2072,11 @@ InitializeComponent();
         {
             if (WallpaperBackdropGrid != null)
             {
-                WallpaperBackdropGrid.CacheMode = new System.Windows.Media.BitmapCache();
-                System.Windows.Media.RenderOptions.SetCachingHint(WallpaperBackdropGrid, System.Windows.Media.CachingHint.Cache);
+                // Never BitmapCache a full-window wallpaper: the cached surface
+                // can retain the pre-maximize frame. LowQuality keeps resampling cheap.
+                WallpaperBackdropGrid.CacheMode = null;
+                System.Windows.Media.RenderOptions.SetCachingHint(WallpaperBackdropGrid, System.Windows.Media.CachingHint.Unspecified);
+                System.Windows.Media.RenderOptions.SetBitmapScalingMode(WallpaperBackdropGrid, System.Windows.Media.BitmapScalingMode.LowQuality);
             }
         }
         catch { }
@@ -1858,6 +2096,9 @@ InitializeComponent();
 
     internal void InitializeServices(nint hwnd)
     {
+        if (_servicesInitialized) return;
+        _servicesInitialized = true;
+
         _winIntegration = App.ServiceProvider?.GetRequiredService<WindowsIntegrationService>();
         if (_winIntegration != null)
         {
@@ -1935,8 +2176,9 @@ InitializeComponent();
         }
         else if (msg == WM_ENTERSIZEMOVE)
         {
+            // Suppress per-frame header syncing and glass rebuilds for the whole
+            // modal resize loop; real work runs once in OnExitSizeMove.
             _isInSizeMove = true;
-            OnEnterSizeMove();
         }
         else if (msg == WM_EXITSIZEMOVE)
         {
@@ -1948,31 +2190,32 @@ InitializeComponent();
 
     private const int WM_GETMINMAXINFO = 0x0024;
     private const int WM_NCHITTEST = 0x0084;
+
+
+
+
     private const int WM_ENTERSIZEMOVE = 0x0231;
     private const int WM_EXITSIZEMOVE = 0x0232;
 
-    private void OnEnterSizeMove()
-    {
-        // Do not apply BitmapCache to ContentGrid/MiniPlayerBorder during resize:
-        // WM_ENTERSIZEMOVE fires for manual resizing as well as moving, and
-        // caching the subtree stretches/distorts the rendered frame while dragging.
-    }
-
+    /// <summary>
+    /// No freeze tricks and no Win32 flags. Only BackgroundGradientOverlay keeps
+    /// a permanent BitmapCache; all heavy work is deferred to WM_EXITSIZEMOVE.
+    /// </summary>
     private void OnExitSizeMove()
     {
-        UpdateNativeCaptionButtonCutout();
+        // The glass backdrop is a pre-rendered, frozen bitmap: rebuilding it is
+        // scheduled once here (after the modal resize loop ends), never per frame.
         _glassDirty = false;
         RebuildGlassBackdropCache();
-        UpdateTracksScrollbarInset();
         _resizeMarqueeTimer.Stop();
         _resizeMarqueeTimer.Start();
+        // One full invalidation at the end of the drag guarantees a clean final
+        // frame even when WPF's dirty-rectangle unions missed a region.
+        RootBorder?.InvalidateVisual();
     }
     private const int HTCLIENT = 1;
-    private const int HTCAPTION = 2;
-    private const int HTMAXBUTTON = 9;
     private const int MinimumWindowWidthDip = 1116;
     private const int MinimumWindowHeightDip = 650;
-    private static readonly bool _testMinMax = Environment.GetEnvironmentVariable("MUSICPLAYER_TEST_MINMAX") == "1";
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct POINT { public int x; public int y; }
@@ -2002,8 +2245,10 @@ InitializeComponent();
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(nint hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
+
+
+
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-        private const int DWMWA_CAPTION_COLOR = 35;
         private const int DWMWA_BORDER_COLOR = 34;
         private const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
 
@@ -2018,43 +2263,29 @@ InitializeComponent();
 
     private void WmGetMinMaxInfo(nint hwnd, nint lParam)
         {
+            // This message fires on EVERY resize step. Keep the work minimal and
+            // never log here - console/file I/O on the UI thread was measurable.
             try
             {
                 var mmi = System.Runtime.InteropServices.Marshal.PtrToStructure<MINMAXINFO>(lParam);
-                var rawMaxSize = mmi.ptMaxSize;
-                var rawMaxPos = mmi.ptMaxPosition;
-                var rawMinTrack = mmi.ptMinTrackSize;
-
-                // AppWindow's non-client implementation queries this message
-                // directly. Because this hook owns WM_GETMINMAXINFO, WPF's
-                // MinWidth/MinHeight are not applied unless we set the tracking
-                // size here as well.
                 var dpi = GetDpiForWindow(hwnd);
                 if (dpi == 0) dpi = 96;
                 mmi.ptMinTrackSize.x = (int)Math.Ceiling(MinimumWindowWidthDip * dpi / 96.0);
                 mmi.ptMinTrackSize.y = (int)Math.Ceiling(MinimumWindowHeightDip * dpi / 96.0);
 
-                if (_testMinMax)
+                nint monitor = MonitorFromWindow(hwnd, 2);
+                if (monitor != nint.Zero)
                 {
-                    LogHelper.LogInfo($"[MINMAX-B] rawMax={rawMaxSize.x}x{rawMaxSize.y} rawPos={rawMaxPos.x},{rawMaxPos.y} rawMin={rawMinTrack.x}x{rawMinTrack.y} appliedMin={mmi.ptMinTrackSize.x}x{mmi.ptMinTrackSize.y}");
-                }
-                else if (!_usesAppWindowTitleBar)
-                {
-                    LogHelper.LogInfo($"[MINMAX-A] rawMax={rawMaxSize.x}x{rawMaxSize.y} rawPos={rawMaxPos.x},{rawMaxPos.y} rawMin={rawMinTrack.x}x{rawMinTrack.y}");
-                    nint monitor = MonitorFromWindow(hwnd, 2);
-                    if (monitor != nint.Zero)
+                    var mi = new MONITORINFO();
+                    mi.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(MONITORINFO));
+                    if (GetMonitorInfo(monitor, ref mi))
                     {
-                        var mi = new MONITORINFO();
-                        mi.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(MONITORINFO));
-                        if (GetMonitorInfo(monitor, ref mi))
-                        {
-                            var work = mi.rcWork;
-                            var mon = mi.rcMonitor;
-                            mmi.ptMaxPosition.x = work.Left - mon.Left;
-                            mmi.ptMaxPosition.y = work.Top - mon.Top;
-                            mmi.ptMaxSize.x = work.Right - work.Left;
-                            mmi.ptMaxSize.y = work.Bottom - work.Top;
-                        }
+                        var work = mi.rcWork;
+                        var mon = mi.rcMonitor;
+                        mmi.ptMaxPosition.x = work.Left - mon.Left;
+                        mmi.ptMaxPosition.y = work.Top - mon.Top;
+                        mmi.ptMaxSize.x = work.Right - work.Left;
+                        mmi.ptMaxSize.y = work.Bottom - work.Top;
                     }
                 }
                 System.Runtime.InteropServices.Marshal.StructureToPtr(mmi, lParam, true);
@@ -2082,8 +2313,11 @@ InitializeComponent();
         }));
     }
 
+    private bool _windowStateApplied;
+
     private void RestoreWindowState()
     {
+        if (_windowStateApplied) return;
         MainViewModel? viewModel = ViewModel;
         if (viewModel == null) return;
         ApplyPersistedWindowState(
@@ -2096,6 +2330,7 @@ InitializeComponent();
 
     internal void ApplyPersistedWindowState(double width, double height, double x, double y, bool maximized)
     {
+        _windowStateApplied = true;
         try
         {
             if (width >= MinWidth) Width = width;
@@ -2217,17 +2452,121 @@ InitializeComponent();
     private void RecentAddCard_Click(object sender, MouseButtonEventArgs e) => ViewModel?.NavigateCommand.Execute("recent_add");
     private void MostPlayCard_Click(object sender, MouseButtonEventArgs e) => ViewModel?.NavigateCommand.Execute("most_played");
 
+    private void AllSongsTabStrip_SelectionChanged(object? sender, EventArgs e)
+    {
+        int index = AllSongsTabStrip.SelectedIndex;
+        if (index >= 0 && index < AllSongTabNames.Length)
+            SwitchTab(AllSongTabNames[index]);
+    }
+
+    private void ThemeCategoryTabStrip_SelectionChanged(object? sender, EventArgs e)
+    {
+        int index = ThemeCategoryTabStrip.SelectedIndex;
+        var categories = ViewModel?.WallpaperCategories;
+        if (categories != null && index >= 0 && index < categories.Count)
+        {
+            ViewModel?.SelectWallpaperCategoryCommand.Execute(categories[index]);
+        }
+    }
+
+    private void ArtistDetailTabStrip_SelectionChanged(object? sender, EventArgs e)
+    {
+        int newIndex = ArtistDetailTabStrip.SelectedIndex;
+        string tab = newIndex == 1 ? "albums" : "tracks";
+        RestoreDetailTrackLists();
+        if (newIndex == 0) QueueDetailTrackListRealization(ArtistDetailList);
+
+        if (ViewModel == null)
+            return;
+        if (tab == ViewModel.ArtistDetailActiveTab)
+            return;
+
+        ArtistDetailTabStrip.TargetContent = ArtistDetailContentHost;
+        // Binding-driven Visibility only; local WPF values would override triggers.
+        ViewModel.ArtistDetailActiveTab = tab;
+    }
+
+    private static readonly string[] AllSongTabNames = { "songs", "artists", "albums", "genres", "folders" };
+
+    private void SynchronizeHeaderTabs(MainViewModel viewModel)
+    {
+        int index = Array.IndexOf(AllSongTabNames, viewModel.CurrentTab);
+        if (index < 0)
+            index = 0;
+        AllSongsTabStrip.SelectedIndex = index;
+        _previousTabIndex = index;
+
+        var themeTabLabels = viewModel.WallpaperCategories
+            .Select(category => category.ToUpperInvariant())
+            .ToArray();
+        if (!ThemeCategoryTabStrip.Tabs.SequenceEqual(themeTabLabels, StringComparer.Ordinal))
+            ThemeCategoryTabStrip.Tabs = themeTabLabels;
+
+        int categoryIndex = -1;
+        for (int i = 0; i < viewModel.WallpaperCategories.Count; i++)
+        {
+            if (string.Equals(viewModel.WallpaperCategories[i], viewModel.SelectedWallpaperCategory, StringComparison.Ordinal))
+            {
+                categoryIndex = i;
+                break;
+            }
+        }
+        ThemeCategoryTabStrip.SelectedIndex = categoryIndex < 0 && viewModel.WallpaperCategories.Count > 0 ? 0 : categoryIndex;
+
+        ArtistDetailTabStrip.SelectedIndex = viewModel.ArtistDetailActiveTab == "albums" ? 1 : 0;
+    }
+
+    private void OnWallpaperCategoriesChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => OnWallpaperCategoriesChanged(sender, e)));
+            return;
+        }
+
+        if (ViewModel is { } viewModel)
+            SynchronizeHeaderTabs(viewModel);
+    }
+
+    private void UpdateAdaptiveHeaderLayout()
+    {
+        var view = ViewModel?.CurrentView;
+        if (string.IsNullOrEmpty(view) || TopBarControls == null)
+            return;
+
+        bool isTabbed = view is "songs" or "theme";
+        bool hasActions = view switch
+        {
+            "songs" or "theme" or "theme_edit" or "playlists" or "folders" or "hidden_folders" or "hidden_files" => true,
+            "artist_detail" or "album_detail" or "genre_detail" or "playlist_detail" => false,
+            _ => ViewModel?.IsNonTrackListSearchableView == true
+        };
+        double headerHeight = isTabbed ? 112 : hasActions ? 84 : 72;
+
+        TopBarControls.Height = headerHeight;
+        TopBarTitleArea.RowDefinitions[0].Height = new GridLength(isTabbed ? 52 : headerHeight);
+        TopBarTitleArea.RowDefinitions[1].Height = new GridLength(isTabbed ? 60 : 0);
+        TopBarActionsGrid.RowDefinitions[0].Height = new GridLength(isTabbed ? 52 : 32);
+        TopBarActionsGrid.RowDefinitions[1].Height = new GridLength(isTabbed ? 60 : hasActions ? 52 : 40);
+        TopBarActionHost.Margin = isTabbed
+            ? new Thickness(0, 0, 24, 14)
+            : new Thickness(0, 0, 24, 10);
+        TopBarActionHost.Visibility = hasActions ? Visibility.Visible : Visibility.Collapsed;
+
+        double titleFontSize = isTabbed ? 22 : hasActions ? 25 : 26;
+        foreach (var textBlock in TopBarTitleStack.Children.OfType<TextBlock>())
+        {
+            if (!ReferenceEquals(textBlock, TopBarTrackCount))
+                textBlock.FontSize = titleFontSize;
+        }
+        TopBarTrackCount.FontSize = 13;
+    }
+
     private int _previousTabIndex;
     private bool _isTabSliding;
     private string? _pendingTab;
     private long _tabTransitionId;
     private long _tracksProbeSampleId;
-
-    private void TabSongs_Click(object sender, RoutedEventArgs e) => SwitchTab("songs");
-    private void TabArtists_Click(object sender, RoutedEventArgs e) => SwitchTab("artists");
-    private void TabAlbums_Click(object sender, RoutedEventArgs e) => SwitchTab("albums");
-    private void TabGenres_Click(object sender, RoutedEventArgs e) => SwitchTab("genres");
-    private void TabFolders_Click(object sender, RoutedEventArgs e) => SwitchTab("folders");
 
     private Grid? GetTabContent(string tab) => tab switch
     {
@@ -2282,9 +2621,6 @@ InitializeComponent();
         bool incomingWasLoaded = incoming.IsLoaded;
         bool incomingMeasureValid = incoming.IsMeasureValid;
         bool incomingArrangeValid = incoming.IsArrangeValid;
-        double w = TabSlideHost.ActualWidth;
-        if (w <= 0) w = 600;
-
         long transitionId = ++_tabTransitionId;
         Action? stopTracksLayoutProbe = null;
         Action<string>? finishImageProbe = null;
@@ -2293,6 +2629,7 @@ InitializeComponent();
         long tracksProbeSampleId = 0L;
 
         _isTabSliding = true;
+        ResetAllGridTransitionStates();
         SmoothScrollHelper.BeginTabSlide(newTab, songsMode);
         ClearColumnSelection();
         vm.CurrentTab = newTab;
@@ -2309,19 +2646,44 @@ InitializeComponent();
             finishPanelProbe = StartBalancedPanelProbe(artistsPanel, "artists", "artists", panelState);
         }
 
-        outgoing.Visibility = Visibility.Visible;
+        foreach (var panel in new[] { TabContent_Songs, TabContent_Artists, TabContent_Albums, TabContent_Genres, TabContent_Folders })
+        {
+            panel.Visibility = Visibility.Collapsed;
+            // Returning to a tab must never inherit blocked input from an
+            // interrupted transition (e.g. FullPlayer -> detail -> back).
+            panel.IsHitTestVisible = true;
+            if (ReferenceEquals(panel, incoming)) continue;
+            // Interrupted slides must not leave a composition layer on a hidden tab.
+            panel.RenderTransform = Transform.Identity;
+            panel.BeginAnimation(UIElement.OpacityProperty, null);
+            panel.Opacity = 1;
+        }
         incoming.Visibility = Visibility.Visible;
+        incoming.IsHitTestVisible = true;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (incoming.Visibility != Visibility.Visible) return;
+            var scroller = FindVisualChild<ScrollViewer>(incoming);
+            var items = scroller != null ? FindVisualChild<ItemsControl>(scroller) : FindVisualChild<ItemsControl>(incoming);
+            if (items != null)
+            {
+                if (!double.IsNaN(items.Width))
+                    items.Width = double.NaN;
+                items.HorizontalAlignment = HorizontalAlignment.Stretch;
+                var panel = FindVisualChild<VirtualizingBalancedPanel>(items);
+                panel?.SetTransitionFrozen(false, double.NaN, relayout: true);
+            }
+        }));
+        TabSlideHost.IsHitTestVisible = true;
 
-        var ease = MotionTokens.EaseOut;
-        var dur = MotionTokens.TabSlide;
+        var dur = TimeSpan.FromMilliseconds(170);
 
-        double incomingStart = movingRight ? w : -w;
-        double outgoingEnd = movingRight ? -w : w;
+        const double slideDistance = 24;
+        double incomingStart = movingRight ? slideDistance : -slideDistance;
 
         var incomingTransform = new TranslateTransform(incomingStart, 0);
-        var outgoingTransform = new TranslateTransform(0, 0);
         incoming.RenderTransform = incomingTransform;
-        outgoing.RenderTransform = outgoingTransform;
+        incoming.Opacity = 0.25;
 
         if (newTab == "songs" && SmoothScrollHelper.ProfilingEnabled)
         {
@@ -2357,6 +2719,19 @@ InitializeComponent();
             {
                 finishImageProbe?.Invoke("transition-superseded");
                 finishPanelProbe?.Invoke("transition-superseded");
+                // This slide never started, but SwitchTab already dimmed/
+                // translated the incoming panel. If it is no longer the
+                // current target, restore neutral state so it cannot sit
+                // blank/input-blocked at 0.25 opacity on its next visit.
+                if (!ReferenceEquals(incoming, GetTabContent(vm.CurrentTab)))
+                {
+                    incomingTransform.BeginAnimation(TranslateTransform.XProperty, null);
+                    incomingTransform.X = 0;
+                    incoming.RenderTransform = Transform.Identity;
+                    incoming.BeginAnimation(UIElement.OpacityProperty, null);
+                    incoming.Opacity = 1;
+                    incoming.IsHitTestVisible = true;
+                }
                 return;
             }
             if (SmoothScrollHelper.ProfilingEnabled)
@@ -2374,8 +2749,8 @@ InitializeComponent();
                     $"tracks={trackCountBefore} artists={artistCountBefore}->{artistCountAfter} " +
                     $"visuals={artistVisualsBefore}->{artistVisualsAfter} relMs={SmoothScrollHelper.TabRelMs():0}");
             }
-            var inAnim = new DoubleAnimation(incomingStart, 0, dur) { EasingFunction = ease };
-            var outAnim = new DoubleAnimation(0, outgoingEnd, dur) { EasingFunction = ease };
+            var inAnim = MotionTokens.SplineAnimation(incomingStart, 0, dur, 0.16, 1.0, 0.3, 1.0);
+            var fadeAnim = MotionTokens.SplineAnimation(0.25, 1.0, dur, 0.16, 1.0, 0.3, 1.0);
 
             inAnim.Completed += (_, _) =>
             {
@@ -2385,15 +2760,23 @@ InitializeComponent();
                 if (newTab == "songs" && songsMode == "grid")
                     finishImageProbe?.Invoke("animation-complete-before-first-render");
                 finishPanelProbe?.Invoke("animation-complete-before-first-render");
-                outgoing.Visibility = Visibility.Collapsed;
-                outgoing.RenderTransform = null;
-                incoming.RenderTransform = null;
+                incomingTransform.BeginAnimation(TranslateTransform.XProperty, null);
+                incomingTransform.X = 0;
+                incoming.RenderTransform = Transform.Identity;
+                incoming.BeginAnimation(UIElement.OpacityProperty, null);
+                incoming.Opacity = 1;
+                TabSlideHost.RenderTransform = Transform.Identity; // never leave an active slide layer behind
                 _isTabSliding = false;
                 AlbumArtLoader.SetScrollingActive(false);
 
                 // Load data only after the actual slide completes, so a delayed
                 // layout/animation start cannot be overtaken by a fixed timeout.
                 vm.LoadTabData(newTab);
+                // First visit to a not-yet-realized tab (e.g. Artists after
+                // FullPlayer -> Artist Detail -> Back): force realization now
+                // that items populate, instead of waiting for scroll/recycle.
+                incoming.InvalidateMeasure();
+                incoming.InvalidateArrange();
                 if (SmoothScrollHelper.ProfilingEnabled)
                 {
                     LogHelper.LogInfo($"TAB-ANIM-COMPLETE {newTab} relMs={SmoothScrollHelper.TabRelMs():0}");
@@ -2407,8 +2790,8 @@ InitializeComponent();
                         new Action(() => SwitchTab(pending)));
             };
 
-            outgoingTransform.BeginAnimation(TranslateTransform.XProperty, outAnim);
             incomingTransform.BeginAnimation(TranslateTransform.XProperty, inAnim);
+            incoming.BeginAnimation(UIElement.OpacityProperty, fadeAnim);
         });
 
         _previousTabIndex = newIndex;
@@ -2423,8 +2806,8 @@ InitializeComponent();
 
     private ItemsControl? FindTracksItemsControl(string mode) =>
         mode == "grid"
-            ? SongsGridScroller.Content as ItemsControl ?? FindVisualChild<ItemsControl>(AllSongsGridPanel)
-            : AllSongsListBox;
+            ? SongsGridScroller.Content as ItemsControl
+            : AllSongsListBox?.InnerListBox;
 
     private AlbumArtUiProbe? BeginTracksImageProbe(string trigger, string mode)
     {
@@ -2658,8 +3041,57 @@ InitializeComponent();
         if (sender is Border card && card.DataContext is FolderItem folder)
         {
             MusicPlayer.Diagnostics.NavigationProbe.BeginNavigation("folders", "folder_detail", "Enter");
-            ViewModel?.NavigateToFolder(folder.Path);
+            // Inside All Songs → Folders the drill happens in-tab (header and
+            // tab strip stay); elsewhere it opens the standalone detail page.
+            if (ViewModel?.IsAllSongsFoldersTabActive == true)
+                ViewModel.OpenFolderInAllSongsTab(folder.Path);
+            else
+                ViewModel?.NavigateToFolder(folder.Path);
         }
+    }
+
+    private void AddManagedFolderFromDetail_Click(object sender, RoutedEventArgs e)
+        => ViewModel?.AddManagedFolderCommand.Execute(null);
+
+    private void FolderDetailSubfolder_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: FolderItem folder }) return;
+        if (ViewModel?.IsAllSongsFoldersTabActive == true)
+            ViewModel.OpenFolderInAllSongsTab(folder.Path);
+        else
+            ViewModel?.NavigateToFolder(folder.Path);
+    }
+
+    private void FolderCrumb_Click(object sender, RoutedEventArgs e)
+    {
+        bool inTabDrill = ViewModel?.IsAllSongsFoldersTabActive == true;
+        if (sender is FrameworkElement { Tag: string path } && !string.IsNullOrWhiteSpace(path))
+        {
+            if (inTabDrill) ViewModel!.OpenFolderInAllSongsTab(path);
+            else ViewModel?.NavigateToFolder(path);
+        }
+        else if (inTabDrill)
+            ViewModel?.CloseAllSongsFolderDrill();
+        else
+            ViewModel?.NavigateCommand.Execute("folders");
+    }
+
+    private void FolderCrumb_Root_Click(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel?.IsAllSongsFolderDrilled == true)
+            ViewModel.CloseAllSongsFolderDrill();
+        else
+            ViewModel?.NavigateCommand.Execute("folders");
+    }
+
+    // Same removal the dedicated view's former X button invoked, now via
+    // right-click on square folder cards in both folder views. Folder is
+    // resolved from PlacementTarget.DataContext (ContextMenu lives in a
+    // separate popup visual tree).
+    private void FolderContextRemove_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextMenuDataContext<FolderItem>(sender) is { } folder)
+            ViewModel?.RemoveManagedFolderCommand.Execute(folder);
     }
 
     private void GenreRow_Click(object sender, MouseButtonEventArgs e)
@@ -2670,7 +3102,13 @@ InitializeComponent();
 
     private void AlbumRow_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_hiddenForwardHeroSource != null || _isBackTransitioning) return;
+        // Recover from any interrupted previous flight: a stale source lock
+        // or stuck back-transition flag must never make cards unclickable
+        // (second-click failure after returning to ArtistDetail/Artists).
+        if (_hiddenForwardHeroSource != null) RestoreHiddenForwardHeroSource();
+        if (_isBackTransitioning && ArtistTransitionOverlay.Visibility != Visibility.Visible)
+            _isBackTransitioning = false;
+        if (_isBackTransitioning) return;
         if (sender is not Border { DataContext: MusicTrack dataContext } border) return;
         BeginAlbumHeroFromCard(border, dataContext);
     }
@@ -2682,7 +3120,13 @@ InitializeComponent();
     // synchronously inside the click so the first rendered frame already morphs.
     private void BeginAlbumHeroFromCard(Border border, MusicTrack dataContext)
     {
-        if (_hiddenForwardHeroSource != null || _isBackTransitioning) return;
+        // Recover from any interrupted previous flight: a stale source lock
+        // or stuck back-transition flag must never make cards unclickable
+        // (second-click failure after returning to ArtistDetail/Artists).
+        if (_hiddenForwardHeroSource != null) RestoreHiddenForwardHeroSource();
+        if (_isBackTransitioning && ArtistTransitionOverlay.Visibility != Visibility.Visible)
+            _isBackTransitioning = false;
+        if (_isBackTransitioning) return;
         _navGen = NavGate.NewNavigation();
         FrameworkElement? square = null;
         if (border.Child is StackPanel sp && sp.Children.Count > 0)
@@ -2708,7 +3152,8 @@ InitializeComponent();
             _stashedArtistHero = null;
         }
 
-        _artistTransitionSourcePos = square.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
+        ResetLibraryCardHoverScale(border);
+        _artistTransitionSourcePos = RectInHeroOverlay(square).TopLeft;
         _artistTransitionSourceSize = new Size(square.ActualWidth, square.ActualHeight);
         _artistTransitionArtistName = dataContext.Album;
         _isAlbumTransition = true;
@@ -2750,84 +3195,116 @@ InitializeComponent();
 
         if (imageSource == null) return;
 
+        var sourceRect = RectInHeroOverlay(square);
+
+        FadeOutDepartingCollectionForDetail(
+            string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal)
+                ? ArtistDetailAlbumsPanel
+                : TabContent_Albums);
         ResetArtistTransition();
         HideForwardHeroSource(square);
 
-        // Immediately cover the source card so there is ZERO black void gap!
-        double targetSize = 280;
-        double scale = Math.Clamp(_artistTransitionSourceSize.Width / targetSize, 0.1, 1.5);
-        ArtistTransitionImage.Source = imageSource;
-        ArtistTransitionGrid.Width = targetSize;
-        ArtistTransitionGrid.Height = targetSize;
-        ArtistTransitionScale.CenterX = targetSize / 2;
-        ArtistTransitionScale.CenterY = targetSize / 2;
-        ArtistTransitionGrid.Clip = new System.Windows.Media.RectangleGeometry(new Rect(0, 0, targetSize, targetSize));
-
-        Canvas.SetLeft(ArtistTransitionGrid, _artistTransitionSourcePos.X + _artistTransitionSourceSize.Width / 2 - targetSize / 2);
-        Canvas.SetTop(ArtistTransitionGrid, _artistTransitionSourcePos.Y + _artistTransitionSourceSize.Height / 2 - targetSize / 2);
-        ArtistTransitionScale.ScaleX = scale;
-        ArtistTransitionScale.ScaleY = scale;
-        ArtistTransitionTranslate.X = 0;
-        ArtistTransitionTranslate.Y = 0;
-        ArtistTransitionOverlay.Opacity = 1.0;
-        ArtistTransitionOverlay.Visibility = Visibility.Visible;
-
-        // Hide album detail page initially
-        AlbumDetailView.Opacity = 0;
+        AlbumDetailView.Opacity = 1;
         _heroTransitionPending = true;
         _albumDetailEnteredViaHero = true;
 
         ViewModel?.NavigateToAlbum(dataContext.Album, dataContext.Artist, dataContext);
 
-        // Synchronous measure + morph start (see ArtistRow_Click): a Loaded-priority
-        // deferral renders one frame with both the old list and the new page hidden.
         try
         {
             AlbumDetailView.UpdateLayout();
             var target = AlbumDetailArtBorder ?? FindAlbumDetailArt();
-            if (target != null && target.ActualWidth > 0)
-            {
-                _artistTransitionTargetPos = target.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
-                _artistTransitionTargetSize = new Size(target.ActualWidth, target.ActualHeight);
-            }
-            else
-            {
-                _artistTransitionTargetPos = new Point(48, 56);
-                _artistTransitionTargetSize = new Size(280, 280);
-            }
+            Rect destRect = target != null && target.ActualWidth > 0
+                ? RectInHeroOverlay(target)
+                : new Rect(48, 56, 256, 256);
+            _artistTransitionTargetPos = destRect.TopLeft;
+            _artistTransitionTargetSize = destRect.Size;
 
-            AlbumDetailView.Opacity = 0;
-            AlbumDetailView.IsHitTestVisible = false;
-            if (AlbumDetailBackRow != null)
-            {
-                AlbumDetailBackRow.Opacity = 0;
-                AlbumDetailBackRow.RenderTransform = new TranslateTransform { Y = -10 };
-            }
-            if (AlbumDetailInfo != null)
-            {
-                AlbumDetailInfo.Opacity = 0;
-                AlbumDetailInfo.RenderTransform = new TranslateTransform { Y = 16 };
-            }
+            AlbumDetailView.Opacity = 1;
+            AlbumDetailView.IsHitTestVisible = true;
             if (target != null)
             {
                 target.Opacity = 0;
                 target.IsHitTestVisible = false;
             }
 
-            LogHelper.LogInfo($"HeroTransition fwd album: src=({_artistTransitionSourcePos.X:F1},{_artistTransitionSourcePos.Y:F1}) target=({_artistTransitionTargetPos.X:F1},{_artistTransitionTargetPos.Y:F1})");
-            StartForwardTransition(imageSource);
+            LogHelper.LogInfo($"HeroTransition fwd album: src=({sourceRect.X:F1},{sourceRect.Y:F1}) target=({destRect.X:F1},{destRect.Y:F1})");
+            _heroTransitionPending = false;
+            PlayDetailContentEntrance(AlbumDetailView);
+            PlayTrackRowListEntrance(AlbumDetailListBox);
+            RunMediaHeroFlight(imageSource, isCircular: false, sourceRect, destRect, 12, 18, 320, () =>
+            {
+                ResetHeroMediaFlight();
+                void Reveal()
+                {
+                    ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
+                    ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
+                    ArtistTransitionOverlay.Opacity = 1;
+                    RestoreHiddenForwardHeroSource();
+                    AlbumDetailView.IsHitTestVisible = true;
+                    if (AlbumDetailArtBorder != null)
+                    {
+                        AlbumDetailArtBorder.BeginAnimation(OpacityProperty, null);
+                        AlbumDetailArtBorder.Visibility = Visibility.Visible;
+                        AlbumDetailArtBorder.Opacity = 1;
+                        AlbumDetailArtBorder.IsHitTestVisible = true;
+                    }
+                    if (AlbumDetailHeroImage != null)
+                    {
+                        AlbumDetailHeroImage.BeginAnimation(OpacityProperty, null);
+                        AlbumDetailHeroImage.Visibility = Visibility.Visible;
+                        AlbumDetailHeroImage.Opacity = 1;
+                    }
+                }
+                if (ViewModel?.CurrentView != "album_detail" || IsAlbumDataReady())
+                {
+                    Reveal();
+                    return;
+                }
+                var gate = new System.Windows.Threading.DispatcherTimer { Interval = MotionTokens.RevealGatePoll };
+                var deadline = DateTime.UtcNow + MotionTokens.RevealGateCap;
+                long gateGen = _navGen;
+                gate.Tick += (_, _) =>
+                {
+                    if (!NavGate.IsCurrent(gateGen))
+                    {
+                        gate.Stop();
+                        RestoreHiddenForwardHeroSource();
+                        if (AlbumDetailArtBorder != null)
+                        {
+                            AlbumDetailArtBorder.BeginAnimation(OpacityProperty, null);
+                            AlbumDetailArtBorder.Visibility = Visibility.Visible;
+                            AlbumDetailArtBorder.Opacity = 1;
+                            AlbumDetailArtBorder.IsHitTestVisible = true;
+                        }
+                        if (AlbumDetailHeroImage != null)
+                        {
+                            AlbumDetailHeroImage.BeginAnimation(OpacityProperty, null);
+                            AlbumDetailHeroImage.Visibility = Visibility.Visible;
+                            AlbumDetailHeroImage.Opacity = 1;
+                        }
+                        return;
+                    }
+                    if (ViewModel?.CurrentView != "album_detail" || IsAlbumDataReady() || DateTime.UtcNow >= deadline)
+                    {
+                        gate.Stop();
+                        Reveal();
+                    }
+                };
+                gate.Start();
+            });
         }
         catch (Exception ex)
         {
             LogHelper.LogError("HeroTransition fwd album failed", ex);
             _heroTransitionPending = false;
             _albumDetailEnteredViaHero = false;
+            ResetHeroMediaFlight();
             RestoreHiddenForwardHeroSource();
             ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
             ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
             ArtistTransitionOverlay.Opacity = 1;
             EnsureDetailPageOpacity();
-            // Restore everything this handler hid before the failure.
             AlbumDetailView.Opacity = 1;
             AlbumDetailView.IsHitTestVisible = true;
             if (AlbumDetailBackRow != null)
@@ -2842,8 +3319,14 @@ InitializeComponent();
             }
             if (AlbumDetailArtBorder != null)
             {
+                AlbumDetailArtBorder.Visibility = Visibility.Visible;
                 AlbumDetailArtBorder.Opacity = 1;
                 AlbumDetailArtBorder.IsHitTestVisible = true;
+            }
+            if (AlbumDetailHeroImage != null)
+            {
+                AlbumDetailHeroImage.Visibility = Visibility.Visible;
+                AlbumDetailHeroImage.Opacity = 1;
             }
         }
     }
@@ -2854,8 +3337,10 @@ InitializeComponent();
     public void ShowNewPlaylistOverlay()
     {
         if (ViewModel == null) return;
-        ViewModel.NewPlaylistName = "My Playlist";
+        RefreshPlaylistNameValidationSnapshot();
+        ViewModel.NewPlaylistName = GetNextPlaylistName();
         ViewModel.ShowNewPlaylistOverlay = true;
+        UpdateNewPlaylistNameValidation();
         Dispatcher.BeginInvoke(() =>
         {
             NewPlaylistNameBox?.SelectAll();
@@ -2871,10 +3356,15 @@ InitializeComponent();
     private void NewPlaylistConfirm_Click(object sender, RoutedEventArgs e)
     {
         if (ViewModel == null) return;
-        var name = ViewModel.NewPlaylistName?.Trim();
-        ViewModel.ShowNewPlaylistOverlay = false;
+        var name = NewPlaylistNameBox?.Text.Trim();
+        if (name != null) ViewModel.NewPlaylistName = name;
+        RefreshPlaylistNameValidationSnapshot();
+        UpdateNewPlaylistNameValidation();
+        if (GetPlaylistNameValidationError(name, null) != null) return;
+        _addToPlaylistCreateConfirmed = _returnToAddToPlaylistAfterCreate;
         if (!string.IsNullOrWhiteSpace(name))
             ViewModel.CreatePlaylistCommand.Execute(name);
+        ViewModel.ShowNewPlaylistOverlay = false;
     }
 
     private void RenamePlaylistCancel_Click(object sender, RoutedEventArgs e)
@@ -2885,11 +3375,84 @@ InitializeComponent();
     private void RenamePlaylistConfirm_Click(object sender, RoutedEventArgs e)
     {
         if (ViewModel == null) return;
-        var name = ViewModel.RenamePlaylistName?.Trim();
+        var name = RenamePlaylistNameBox?.Text.Trim();
+        if (name != null) ViewModel.RenamePlaylistName = name;
         var p = ViewModel.RenamingPlaylist;
+        RefreshPlaylistNameValidationSnapshot();
+        UpdateRenamePlaylistNameValidation();
+        if (p == null || GetPlaylistNameValidationError(name, p.Id) != null) return;
         ViewModel.ShowRenamePlaylistOverlay = false;
-        if (p != null && !string.IsNullOrWhiteSpace(name))
+        if (!string.IsNullOrWhiteSpace(name))
             ViewModel.RenamePlaylistCommand.Execute((p, name));
+    }
+
+    private void RefreshPlaylistNameValidationSnapshot()
+    {
+        _playlistNameValidationSnapshot = ViewModel?.GetPlaylistNameValidationSnapshot() ?? new List<Playlist>();
+    }
+
+    private string GetNextPlaylistName()
+    {
+        var existingNames = _playlistNameValidationSnapshot
+            .Select(playlist => playlist.Name.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        const string baseName = "My Playlist";
+        if (!existingNames.Contains(baseName)) return baseName;
+
+        for (int suffix = 1; ; suffix++)
+        {
+            string candidate = $"{baseName} {suffix}";
+            if (!existingNames.Contains(candidate)) return candidate;
+        }
+    }
+
+    private string? GetPlaylistNameValidationError(string? name, int? excludedPlaylistId)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "Playlist name cannot be empty";
+        string normalized = name.Trim();
+        return _playlistNameValidationSnapshot.Any(playlist =>
+                playlist.Id != excludedPlaylistId &&
+                string.Equals(playlist.Name.Trim(), normalized, StringComparison.OrdinalIgnoreCase))
+            ? "Playlist name already exists"
+            : null;
+    }
+
+    private void UpdateNewPlaylistNameValidation()
+    {
+        if (NewPlaylistCreateButton == null || NewPlaylistNameValidation == null) return;
+        string? error = GetPlaylistNameValidationError(NewPlaylistNameBox?.Text, null);
+        NewPlaylistCreateButton.IsEnabled = error == null;
+        NewPlaylistNameValidation.Text = error ?? string.Empty;
+        NewPlaylistNameValidation.Visibility = error == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdateRenamePlaylistNameValidation()
+    {
+        if (RenamePlaylistConfirmButton == null || RenamePlaylistNameValidation == null) return;
+        string? error = GetPlaylistNameValidationError(RenamePlaylistNameBox?.Text, ViewModel?.RenamingPlaylist?.Id);
+        RenamePlaylistConfirmButton.IsEnabled = error == null;
+        RenamePlaylistNameValidation.Text = error ?? string.Empty;
+        RenamePlaylistNameValidation.Visibility = error == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void NewPlaylistNameBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateNewPlaylistNameValidation();
+
+    private void RenamePlaylistNameBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateRenamePlaylistNameValidation();
+
+    private void NewPlaylistNameBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        if (NewPlaylistCreateButton.IsEnabled)
+            NewPlaylistConfirm_Click(NewPlaylistCreateButton, new RoutedEventArgs());
+    }
+
+    private void RenamePlaylistNameBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        if (RenamePlaylistConfirmButton.IsEnabled)
+            RenamePlaylistConfirm_Click(RenamePlaylistConfirmButton, new RoutedEventArgs());
     }
 
     private void FavoritesPlaylist_Click(object sender, MouseButtonEventArgs e) => ViewModel?.NavigateCommand.Execute("favorites");
@@ -2900,11 +3463,1159 @@ InitializeComponent();
             ViewModel?.NavigateToPlaylist(dataContext.Id, dataContext.Name);
     }
 
+    // Opens the New Playlist modal (ZIndex 70) above the still-open
+    // Playlists popup (ZIndex 50); ShowPlaylistsOverlay is left untouched.
+    private void PlaylistsPopupNew_Click(object sender, RoutedEventArgs e)
+    {
+        ShowNewPlaylistOverlay();
+    }
+
+    private void PlaylistsPopupCard_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement card || card.DataContext is not PlaylistViewModel dataContext)
+            return;
+
+        if (ViewModel != null && string.Equals(ViewModel.CurrentView, "playlist_detail", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ViewModel.CurrentPlaylistId == dataContext.Id)
+            {
+                // Already viewing this playlist: just dismiss the popup.
+                // No morph, no reload, no artwork flicker.
+                ViewModel.ShowPlaylistsOverlay = false;
+                return;
+            }
+
+            // Different playlist from an existing detail page: NO hero flight
+            // (the card is inside a modal popup, not the page flow). Reset
+            // prior morph state, close popup, switch detail, and play a
+            // lightweight fade/micro-slide. Flags stay set so Back still
+            // returns to the previous page + reopened popup.
+            CleanupPlaylistHero(restoreDetailArt: false);
+            _playlistHeroEntered = true;
+            _playlistOpenedFromPopup = true;
+            _playlistHeroId = dataContext.Id;
+            ViewModel.ShowPlaylistsOverlay = false;
+            ViewModel.NavigateToPlaylist(dataContext.Id, dataContext.Name);
+            AnimatePlaylistDetailSwitch();
+            return;
+        }
+
+        BeginPlaylistHeroFromCard(card, dataContext, fromPopup: true);
+    }
+
+    // iOS-style playlist hero morph (forward): fly the card's artwork tile
+    // snapshot from its rect to the PlaylistDetail hero square while the
+    // card's right half fades out and the detail body fades/slides in.
+    // Any failure falls back to plain navigation with all state restored.
+    internal void BeginPlaylistHeroFromCard(FrameworkElement card, PlaylistViewModel playlist, bool fromPopup)
+    {
+        if (ViewModel == null) return;
+        // A previous hero entry whose reverse never ran (user navigated away
+        // by sidebar/tab instead of Back) must not disable morphs forever.
+        if (_playlistHeroEntered && !string.Equals(ViewModel.CurrentView, "playlist_detail", StringComparison.OrdinalIgnoreCase))
+            CleanupPlaylistHero(restoreDetailArt: false);
+        if (_playlistHeroEntered || _isBackTransitioning)
+        {
+            if (fromPopup && ViewModel != null) ViewModel.ShowPlaylistsOverlay = false;
+            ViewModel.NavigateToPlaylist(playlist.Id, playlist.Name);
+            return;
+        }
+
+        try
+        {
+            // Settle layout and strip the card's hover scale before measuring:
+            // a live 1.03 ScaleTransform inflates/offsets the source rect, so
+            // the flight would launch from the wrong size and position.
+            card.UpdateLayout();
+            ResetHomeCardHoverScale(card);
+
+            var tile = FindPlaylistArtTile(card);
+            if (tile == null || tile.ActualWidth <= 0 || tile.ActualHeight <= 0)
+                throw new InvalidOperationException("playlist art tile not found");
+
+            var snapshot = CapturePlaylistTile(tile, 280);
+            if (snapshot == null) throw new InvalidOperationException("playlist tile snapshot failed");
+
+            var sourceRect = RectInOverlay(tile);
+            var rightPanel = FindPlaylistRightPanel(card);
+
+            long gen = ++_playlistHeroGen;
+            _playlistHeroEntered = true;
+            _playlistOpenedFromPopup = fromPopup;
+            _playlistHeroId = playlist.Id;
+            _playlistHeroSourceTile = tile;
+            _playlistHeroSourceRight = rightPanel;
+
+            // Hide only the artwork slot; the whole card container presses,
+            // expands and dissolves into the flying tile (unified choreography).
+            tile.BeginAnimation(UIElement.OpacityProperty, null);
+            tile.Opacity = 0;
+            StagePlaylistCardExit(card, fromPopup);
+
+            ViewModel.NavigateToPlaylist(playlist.Id, playlist.Name);
+
+            PlaylistDetailView.UpdateLayout();
+            var destTile = PlaylistDetailArtBorder;
+            Rect destRect;
+            if (destTile != null && destTile.ActualWidth > 0)
+            {
+                destRect = RectInOverlay(destTile);
+            }
+            else
+            {
+                // Guaranteed fallback from known detail layout: inner grid
+                // margin (24,12) + tile margin (24,24) at fixed 280x280.
+                var viewRect = RectInOverlay(PlaylistDetailView);
+                destRect = new Rect(viewRect.X + 48, viewRect.Y + 36, 280, 280);
+            }
+            var sourceInContent = sourceRect;
+
+            if (destTile != null)
+            {
+                destTile.BeginAnimation(UIElement.OpacityProperty, null);
+                destTile.Opacity = 0;
+            }
+
+            FadePlaylistDetailBodyIn(gen);
+            // Hide the popup in the SAME frame the tile starts flying: no
+            // stacked full-window opacity blending during the morph.
+            if (fromPopup && ViewModel != null) ViewModel.ShowPlaylistsOverlay = false;
+            StartPlaylistMorph(snapshot, sourceInContent, destRect, TimeSpan.FromMilliseconds(320), reverse: false, fromRadius: 10, toRadius: 16);
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistHero forward fallback: {ex.Message}");
+            CleanupPlaylistHero(restoreDetailArt: true);
+            if (fromPopup && ViewModel != null) ViewModel.ShowPlaylistsOverlay = false;
+            ViewModel.NavigateToPlaylist(playlist.Id, playlist.Name);
+        }
+    }
+
+    // Lightweight detail->detail switch (different playlist chosen from the
+    // popup while already on PlaylistDetail): 200ms opacity fade (CubicEase
+    // EaseOut) + 14px micro-slide (project spline) on the inner body grid.
+    // No morph tile, no layout-bound animation; completion restores neutral
+    // body state via ResetPlaylistDetailBody (generation-guarded).
+    private void AnimatePlaylistDetailSwitch()
+    {
+        long gen = _playlistHeroGen;
+        if (PlaylistDetailArtBorder != null)
+        {
+            PlaylistDetailArtBorder.BeginAnimation(UIElement.OpacityProperty, null);
+            PlaylistDetailArtBorder.Opacity = 1;
+        }
+
+        var body = PlaylistDetailView != null && VisualTreeHelper.GetChildrenCount(PlaylistDetailView) > 0
+            ? VisualTreeHelper.GetChild(PlaylistDetailView, 0) as FrameworkElement
+            : null;
+        if (body == null) return;
+
+        var translate = new TranslateTransform(14, 0);
+        body.RenderTransform = translate;
+        body.BeginAnimation(UIElement.OpacityProperty, null);
+        body.Opacity = 0;
+
+        var fade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(200))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        var slide = MotionTokens.SplineAnimation(14, 0, TimeSpan.FromMilliseconds(200), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        fade.Completed += (_, _) =>
+        {
+            if (gen != _playlistHeroGen) return;
+            ResetPlaylistDetailBody();
+        };
+        translate.BeginAnimation(TranslateTransform.XProperty, slide, HandoffBehavior.SnapshotAndReplace);
+        body.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    // Unified playlist card choreography (mirrors WinUI timings/easing
+    // 1:1): forward press 1.0->0.965 (55ms), then expand/fade ->1.06/+14px/0
+    // (135ms); reverse staged at 1.06/+14px/opacity0, contracts in from
+    // t=90ms over 210ms, landing settle pulse 0.985 (45ms) -> 1.0 (65ms).
+    // TransformGroup around the card center; the card's previous transform
+    // (e.g. Home hover ScaleTransform) is restored afterwards with its
+    // scale reset to 1 so hover never fights the flight.
+    private DoubleAnimationUsingKeyFrames PlaylistCardKeyAnim(double[] values, double[] timesMs)
+    {
+        var anim = new DoubleAnimationUsingKeyFrames();
+        double previousMs = 0;
+        for (int i = 0; i < values.Length; i++)
+        {
+            double ms = Math.Max(timesMs[i], previousMs);
+            previousMs = ms;
+            if (i == 0)
+            {
+                anim.KeyFrames.Add(new DiscreteDoubleKeyFrame(values[i], KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(ms))));
+            }
+            else
+            {
+                anim.KeyFrames.Add(new SplineDoubleKeyFrame(
+                    values[i],
+                    KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(ms)),
+                    new KeySpline(DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y)));
+            }
+        }
+        anim.Duration = TimeSpan.FromMilliseconds(previousMs);
+        Timeline.SetDesiredFrameRate(anim, 60);
+        return anim;
+    }
+
+    private static bool IsPlaylistCardLive(FrameworkElement? card)
+    {
+        try { return card != null && card.IsLoaded && PresentationSource.FromVisual(card) != null; }
+        catch { return false; }
+    }
+
+    private void InstallPlaylistCardTransform(FrameworkElement card)
+    {
+        _playlistMorphCard = card;
+        _playlistMorphCardPrevTransform = card.RenderTransform;
+        _playlistMorphCardPrevOrigin = card.RenderTransformOrigin;
+        _playlistMorphCardScale = new ScaleTransform(1, 1);
+        _playlistMorphCardTranslate = new TranslateTransform(0, 0);
+        var group = new TransformGroup();
+        group.Children.Add(_playlistMorphCardScale);
+        group.Children.Add(_playlistMorphCardTranslate);
+        card.RenderTransform = group;
+        card.RenderTransformOrigin = new Point(0.5, 0.5);
+    }
+
+    private void RestorePlaylistMorphCard()
+    {
+        var card = _playlistMorphCard;
+        if (card == null) return;
+        var prevTransform = _playlistMorphCardPrevTransform;
+        var prevOrigin = _playlistMorphCardPrevOrigin;
+        _playlistMorphCard = null;
+        _playlistMorphCardScale = null;
+        _playlistMorphCardTranslate = null;
+        _playlistMorphCardPrevTransform = null;
+        try
+        {
+            card.BeginAnimation(UIElement.OpacityProperty, null);
+            card.Opacity = 1;
+            if (prevTransform is ScaleTransform prevScale)
+            {
+                prevScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                prevScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                prevScale.ScaleX = 1;
+                prevScale.ScaleY = 1;
+            }
+            else if (prevTransform is TransformGroup prevGroup)
+            {
+                foreach (var child in prevGroup.Children)
+                {
+                    if (child is ScaleTransform prevChildScale)
+                    {
+                        prevChildScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                        prevChildScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                        prevChildScale.ScaleX = 1;
+                        prevChildScale.ScaleY = 1;
+                    }
+                    else if (child is TranslateTransform prevChildTranslate)
+                    {
+                        prevChildTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+                        prevChildTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                        prevChildTranslate.X = 0;
+                        prevChildTranslate.Y = 0;
+                    }
+                }
+            }
+            card.RenderTransform = prevTransform ?? Transform.Identity;
+            card.RenderTransformOrigin = prevOrigin;
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistCardRestore skipped: {ex.Message}");
+        }
+    }
+
+    private void StagePlaylistCardExit(FrameworkElement card, bool fromPopup)
+    {
+        // Popup cards belong to an overlay that collapses in the same frame
+        // we navigate away: never replace RenderTransform or BeginAnimation
+        // on a closing/detached popup item (immediate crash source). The
+        // flying hero tile still runs; only the card exit is skipped.
+        if (fromPopup || !IsPlaylistCardLive(card)) return;
+        try
+        {
+            InstallPlaylistCardTransform(card);
+            var scale = _playlistMorphCardScale!;
+            var translate = _playlistMorphCardTranslate!;
+            card.BeginAnimation(UIElement.OpacityProperty, null);
+            card.Opacity = 1;
+            scale.ScaleX = 1;
+            scale.ScaleY = 1;
+            translate.X = 0;
+            translate.Y = 0;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, PlaylistCardKeyAnim(new[] { 1.0, 0.965, 1.06 }, new[] { 0.0, 55.0, 190.0 }), HandoffBehavior.SnapshotAndReplace);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, PlaylistCardKeyAnim(new[] { 1.0, 0.965, 1.06 }, new[] { 0.0, 55.0, 190.0 }), HandoffBehavior.SnapshotAndReplace);
+            translate.BeginAnimation(TranslateTransform.XProperty, PlaylistCardKeyAnim(new[] { 0.0, 0.0, 14.0 }, new[] { 0.0, 55.0, 190.0 }), HandoffBehavior.SnapshotAndReplace);
+            card.BeginAnimation(UIElement.OpacityProperty, PlaylistCardKeyAnim(new[] { 1.0, 1.0, 0.0 }, new[] { 0.0, 55.0, 190.0 }), HandoffBehavior.SnapshotAndReplace);
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistCardExit skipped: {ex.Message}");
+            try { RestorePlaylistMorphCard(); } catch { }
+        }
+    }
+
+    private void StagePlaylistCardReturn(FrameworkElement card, long gen)
+    {
+        if (!IsPlaylistCardLive(card)) return;
+        try
+        {
+            InstallPlaylistCardTransform(card);
+            var scale = _playlistMorphCardScale!;
+            var translate = _playlistMorphCardTranslate!;
+            card.BeginAnimation(UIElement.OpacityProperty, null);
+            scale.ScaleX = 1.06;
+            scale.ScaleY = 1.06;
+            translate.X = 14;
+            translate.Y = 0;
+            card.Opacity = 0;
+            _ = AnimatePlaylistCardReturnInAsync(card, scale, translate, gen);
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistCardReturn staging skipped: {ex.Message}");
+            try { RestorePlaylistMorphCard(); } catch { }
+        }
+    }
+
+    private async Task AnimatePlaylistCardReturnInAsync(FrameworkElement card, ScaleTransform scale, TranslateTransform translate, long gen)
+    {
+        await Task.Delay(90);
+        if (gen != _playlistHeroGen || !ReferenceEquals(_playlistMorphCard, card)) return;
+        if (!IsPlaylistCardLive(card)) return;
+        try
+        {
+        var duration = TimeSpan.FromMilliseconds(210);
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, MotionTokens.SplineAnimation(1.06, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y), HandoffBehavior.SnapshotAndReplace);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, MotionTokens.SplineAnimation(1.06, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y), HandoffBehavior.SnapshotAndReplace);
+        translate.BeginAnimation(TranslateTransform.XProperty, MotionTokens.SplineAnimation(14, 0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y), HandoffBehavior.SnapshotAndReplace);
+        card.BeginAnimation(UIElement.OpacityProperty, MotionTokens.SplineAnimation(0.0, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y), HandoffBehavior.SnapshotAndReplace);
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistCardReturnIn skipped: {ex.Message}");
+        }
+    }
+
+    private void PlayPlaylistCardLandingSettle()
+    {
+        var card = _playlistMorphCard;
+        var scale = _playlistMorphCardScale;
+        if (card == null || scale == null || !IsPlaylistCardLive(card))
+        {
+            try { RestorePlaylistMorphCard(); } catch { }
+            return;
+        }
+        try
+        {
+            card.BeginAnimation(UIElement.OpacityProperty, null);
+            card.Opacity = 1;
+            if (_playlistMorphCardTranslate != null)
+            {
+                _playlistMorphCardTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+                _playlistMorphCardTranslate.X = 0;
+            }
+            var pulseX = PlaylistCardKeyAnim(new[] { 1.0, 0.985, 1.0 }, new[] { 0.0, 45.0, 110.0 });
+            pulseX.Completed += (_, _) =>
+            {
+                try { RestorePlaylistMorphCard(); } catch { }
+            };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, pulseX, HandoffBehavior.SnapshotAndReplace);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, PlaylistCardKeyAnim(new[] { 1.0, 0.985, 1.0 }, new[] { 0.0, 45.0, 110.0 }), HandoffBehavior.SnapshotAndReplace);
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistCardSettle skipped: {ex.Message}");
+            try { RestorePlaylistMorphCard(); } catch { }
+        }
+    }
+
+    private void FadePlaylistDetailBodyIn(long gen)
+    {
+        var body = PlaylistDetailView != null && VisualTreeHelper.GetChildrenCount(PlaylistDetailView) > 0
+            ? VisualTreeHelper.GetChild(PlaylistDetailView, 0) as FrameworkElement
+            : null;
+        if (body == null) return;
+        var translate = new TranslateTransform(22, 0);
+        body.RenderTransform = translate;
+        body.BeginAnimation(UIElement.OpacityProperty, null);
+        body.Opacity = 0;
+        var duration = TimeSpan.FromMilliseconds(260);
+        var slide = MotionTokens.SplineAnimation(22, 0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        slide.BeginTime = TimeSpan.FromMilliseconds(40);
+        var fade = MotionTokens.SplineAnimation(0.0, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        fade.BeginTime = TimeSpan.FromMilliseconds(40);
+        fade.Completed += (_, _) =>
+        {
+            if (gen != _playlistHeroGen) return;
+            translate.BeginAnimation(TranslateTransform.XProperty, null);
+            translate.X = 0;
+            body.BeginAnimation(UIElement.OpacityProperty, null);
+            body.Opacity = 1;
+            body.RenderTransform = Transform.Identity;
+        };
+        translate.BeginAnimation(TranslateTransform.XProperty, slide, HandoffBehavior.SnapshotAndReplace);
+        body.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void StartPlaylistMorph(ImageSource snapshot, Rect fromRect, Rect toRect, TimeSpan duration, bool reverse, double fromRadius, double toRadius)
+    {
+        // Transform-only flight: the Border keeps the detail hero's natural
+        // size (280x280, CornerRadius 12) and ONLY Scale+Translate animate.
+        // No Width/Height layout passes and no per-frame corner loop: the
+        // rendered corner radius scales proportionally with the tile (12 at
+        // detail size, ~2 at card size) and lands exactly at 12/idle with no
+        // snap. RenderTransformOrigin is pinned to (0,0) so scale+translate
+        // map the natural rect exactly onto fromRect -> toRect.
+        long gen = _playlistHeroGen;
+        UpdateHeroOverlayClip();
+        ArtistTransitionGrid.Clip = null;
+        ArtistTransitionGrid.Visibility = Visibility.Collapsed;
+        ArtistTransitionOverlay.Opacity = 1.0;
+        ArtistTransitionOverlay.Visibility = Visibility.Visible;
+
+        Rect natural = reverse ? fromRect : toRect;
+        var scale = PlaylistMorphScale;
+        var translate = PlaylistMorphTranslate;
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        translate.BeginAnimation(TranslateTransform.XProperty, null);
+        translate.BeginAnimation(TranslateTransform.YProperty, null);
+        PlaylistMorphBorder.RenderTransformOrigin = new Point(0, 0);
+        PlaylistMorphBorder.Visibility = Visibility.Visible;
+        PlaylistMorphBorder.Opacity = 1.0;
+        PlaylistMorphScrim.Opacity = 0;
+        _playlistMorphLandDim = 0;
+        _playlistMorphLandFraction = 1;
+        PlaylistMorphBorder.Width = natural.Width;
+        PlaylistMorphBorder.Height = natural.Height;
+        PlaylistMorphBorder.CornerRadius = new CornerRadius(12);
+        Canvas.SetLeft(PlaylistMorphBorder, natural.X);
+        Canvas.SetTop(PlaylistMorphBorder, natural.Y);
+        PlaylistMorphGlyph.Width = natural.Width * (18.0 / 42.0);
+        PlaylistMorphGlyph.Height = natural.Width * (18.0 / 42.0);
+
+        double sx0 = natural.Width > 0 ? fromRect.Width / natural.Width : 1;
+        double sy0 = natural.Height > 0 ? fromRect.Height / natural.Height : 1;
+        double sx1 = natural.Width > 0 ? toRect.Width / natural.Width : 1;
+        double sy1 = natural.Height > 0 ? toRect.Height / natural.Height : 1;
+        double tx0 = fromRect.X - natural.X;
+        double ty0 = fromRect.Y - natural.Y;
+        double tx1 = toRect.X - natural.X;
+        double ty1 = toRect.Y - natural.Y;
+        scale.ScaleX = sx0;
+        scale.ScaleY = sy0;
+        _playlistMorphFromScaleX = sx0;
+        _playlistMorphToScaleX = sx1;
+        _playlistMorphFromRadius = fromRadius;
+        _playlistMorphToRadius = toRadius;
+        _playlistMorphFromRect = fromRect;
+        _playlistMorphToRect = toRect;
+        _playlistMorphDurationMs = duration.TotalMilliseconds;
+        _playlistMorphTrackingGen = gen;
+        _playlistMorphLostAtT = -1;
+        PlaylistMorphBorder.CornerRadius = new CornerRadius(fromRadius / Math.Max(sx0, 0.05));
+        CompositionTarget.Rendering -= OnPlaylistMorphRendering;
+        CompositionTarget.Rendering -= OnPlaylistMorphTrackingRendering;
+        translate.X = tx0;
+        translate.Y = ty0;
+
+        if (reverse && _playlistMorphLiveTarget != null)
+        {
+            // Live tracking: drive scale/translate/radius per frame from the
+            // moving target card so scrolling mid-return stays landed.
+            // Transforms are cached and refreshed only when the target's
+            // layout version changes — a sidebar toggle mid-flight bumps it
+            // (layout passes during the pane animation) and the next frame
+            // re-aims at the new rect with no UpdateLayout/tree-walk stalls.
+            StopPlaylistMorphTrackingCache();
+            _playlistMorphTrackingWatch.Restart();
+            var morphTrack = _playlistMorphLiveTarget;
+            _morphLayoutHandler = (_, _) => _morphLayoutVersion++;
+            morphTrack.LayoutUpdated += _morphLayoutHandler;
+            CompositionTarget.Rendering += OnPlaylistMorphTrackingRendering;
+            return;
+        }
+
+        CompositionTarget.Rendering += OnPlaylistMorphRendering;
+        var sx = MotionTokens.SplineAnimation(sx0, sx1, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        var sy = MotionTokens.SplineAnimation(sy0, sy1, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        var tx = MotionTokens.SplineAnimation(tx0, tx1, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        var ty = MotionTokens.SplineAnimation(ty0, ty1, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        ty.Completed += (_, _) =>
+        {
+            if (gen != _playlistHeroGen) return;
+            if (reverse) CleanupPlaylistHeroAfterReverse(); else CleanupPlaylistHeroAfterForward();
+        };
+        Timeline.SetDesiredFrameRate(sx, 120);
+        Timeline.SetDesiredFrameRate(sy, 120);
+        Timeline.SetDesiredFrameRate(tx, 120);
+        Timeline.SetDesiredFrameRate(ty, 120);
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, sx, HandoffBehavior.SnapshotAndReplace);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, sy, HandoffBehavior.SnapshotAndReplace);
+        translate.BeginAnimation(TranslateTransform.XProperty, tx, HandoffBehavior.SnapshotAndReplace);
+        translate.BeginAnimation(TranslateTransform.YProperty, ty, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    // Corner-radius compensation driven from CompositionTarget.Rendering.
+    // (ScaleTransform.Changed is Freezable.Changed: mutating a DP from inside
+    // it re-enters WPF's animation pass and crashes. Rendering fires outside
+    // the animation evaluation, so reading the animated ScaleX and updating
+    // CornerRadius there is safe.) Guarded: visibility check, change
+    // threshold, clamped scale/radius, full try/catch.
+    private void OnPlaylistMorphRendering(object? sender, EventArgs e)
+    {
+        try
+        {
+            if (PlaylistMorphBorder.Visibility != Visibility.Visible) return;
+            double scaleX = Math.Clamp(PlaylistMorphScale.ScaleX, 0.05, 2.0);
+            double denominator = _playlistMorphToScaleX - _playlistMorphFromScaleX;
+            double t = Math.Abs(denominator) > 0.0001
+                ? Math.Clamp((scaleX - _playlistMorphFromScaleX) / denominator, 0.0, 1.0)
+                : 1.0;
+            double visualRadius = _playlistMorphFromRadius
+                + (_playlistMorphToRadius - _playlistMorphFromRadius) * t;
+            double compensatedRadius = Math.Clamp(visualRadius / scaleX, 0.0, 140.0);
+            if (Math.Abs(PlaylistMorphBorder.CornerRadius.TopLeft - compensatedRadius) > 0.05)
+                PlaylistMorphBorder.CornerRadius = new CornerRadius(compensatedRadius);
+            PlaylistMorphScrim.CornerRadius = PlaylistMorphBorder.CornerRadius;
+            if (t >= 1.0)
+                CompositionTarget.Rendering -= OnPlaylistMorphRendering;
+        }
+        catch { }
+    }
+
+    private void OnPlaylistMorphTrackingRendering(object? sender, EventArgs e)
+    {
+        try
+        {
+            var track = _playlistMorphLiveTarget;
+            if (track == null || PlaylistMorphBorder.Visibility != Visibility.Visible)
+            {
+                CompositionTarget.Rendering -= OnPlaylistMorphTrackingRendering;
+                return;
+            }
+            double t = Math.Clamp(_playlistMorphTrackingWatch.Elapsed.TotalMilliseconds / Math.Max(1, _playlistMorphDurationMs), 0.0, 1.0);
+            double eased = EvalCubicBezier(t, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            bool lost = false;
+            double viewportFraction = 1.0;
+            if (track.IsLoaded && track.ActualWidth > 0 && track.IsVisible)
+            {
+                try
+                {
+                    var (measured, viewport) = MeasurePlaylistMorphTracked(track);
+                    viewportFraction = HeroViewportOverlapFraction(measured, viewport);
+                    if (viewportFraction <= 0) lost = true;
+                    else _playlistMorphToRect = measured;
+                }
+                catch { lost = true; }
+            }
+            else lost = true;
+            if (lost && _playlistMorphLostAtT < 0) _playlistMorphLostAtT = t;
+            double occlusionFactor = 1.0 - viewportFraction;
+            double approach = SmoothStep(0.35, 1.0, eased);
+            double dimAmount = occlusionFactor * 0.48 * approach;
+            double playlistOpacity = 1.0;
+            if (_playlistMorphLostAtT >= 0)
+            {
+                double remaining = Math.Max(0.05, 1.0 - _playlistMorphLostAtT);
+                double lostProgress = Math.Clamp((t - _playlistMorphLostAtT) / remaining, 0.0, 1.0);
+                playlistOpacity = Math.Clamp(1.0 - lostProgress, 0.0, 1.0);
+                dimAmount = Math.Max(dimAmount, lostProgress * 0.65);
+            }
+            _playlistMorphLandDim = dimAmount;
+            _playlistMorphLandFraction = viewportFraction;
+            PlaylistMorphBorder.Opacity = playlistOpacity;
+            PlaylistMorphScrim.Opacity = dimAmount;
+
+            Rect from = _playlistMorphFromRect;
+            Rect to = _playlistMorphToRect;
+            double curX = from.X + (to.X - from.X) * eased;
+            double curY = from.Y + (to.Y - from.Y) * eased;
+            double curW = from.Width + (to.Width - from.Width) * eased;
+            double curH = from.Height + (to.Height - from.Height) * eased;
+            double scaleX = Math.Clamp(from.Width > 0 ? curW / from.Width : 1.0, 0.05, 2.0);
+            double scaleY = Math.Clamp(from.Height > 0 ? curH / from.Height : 1.0, 0.05, 2.0);
+            PlaylistMorphScale.ScaleX = scaleX;
+            PlaylistMorphScale.ScaleY = scaleY;
+            PlaylistMorphTranslate.X = curX - from.X;
+            PlaylistMorphTranslate.Y = curY - from.Y;
+            double visualRadius = _playlistMorphFromRadius
+                + (_playlistMorphToRadius - _playlistMorphFromRadius) * eased;
+            double compensatedRadius = Math.Clamp(visualRadius / Math.Max(scaleX, 0.05), 0.0, 140.0);
+            if (Math.Abs(PlaylistMorphBorder.CornerRadius.TopLeft - compensatedRadius) > 0.05)
+                PlaylistMorphBorder.CornerRadius = new CornerRadius(compensatedRadius);
+            PlaylistMorphScrim.CornerRadius = PlaylistMorphBorder.CornerRadius;
+
+            if (t >= 1.0)
+            {
+                CompositionTarget.Rendering -= OnPlaylistMorphTrackingRendering;
+                StopPlaylistMorphTrackingCache();
+                PlaylistMorphBorder.Opacity = 1.0;
+                if (_playlistMorphTrackingGen != _playlistHeroGen) return;
+                CleanupPlaylistHeroAfterReverse();
+                if (_playlistMorphLandDim > 0.02 && _playlistMorphLandFraction > 0.05)
+                    RecoverLandedArtworkDim(track, _playlistMorphLandDim);
+            }
+        }
+        catch { }
+    }
+
+    // Cached target/viewport transforms for playlist morph tracking. The
+    // cache is rebuilt only when the target's LayoutUpdated version changes
+    // (scroll arrange, sidebar toggle mid-flight), so steady-state frames
+    // pay a single Matrix multiply — no UpdateLayout, no ancestor walks.
+    private (Rect Measured, Rect Viewport) MeasurePlaylistMorphTracked(FrameworkElement track)
+    {
+        var parent = OverlayParentVisual;
+        if (_morphCachedLayoutVersion != _morphLayoutVersion || _morphTrackTransform == null)
+        {
+            _morphTrackTransform = track.TransformToAncestor(parent);
+            _morphOverlayTransform = ArtistTransitionOverlay.TransformToAncestor(parent);
+            _morphViewportScroller = FindAncestor<ScrollViewer>(track);
+            _morphViewportTransform = _morphViewportScroller?.TransformToAncestor(parent);
+            _morphCachedLayoutVersion = _morphLayoutVersion;
+        }
+        var origin = _morphOverlayTransform!.Transform(new Point(0, 0));
+        var rect = _morphTrackTransform!.TransformBounds(new Rect(0, 0, track.ActualWidth, track.ActualHeight));
+        var measured = new Rect(rect.X - origin.X, rect.Y - origin.Y, rect.Width, rect.Height);
+        Rect viewport;
+        if (_morphViewportScroller is { ActualWidth: > 0, ActualHeight: > 0 } scroller && _morphViewportTransform != null)
+        {
+            var vr = _morphViewportTransform.TransformBounds(new Rect(0, 0, scroller.ActualWidth, scroller.ActualHeight));
+            viewport = new Rect(vr.X - origin.X, vr.Y - origin.Y, vr.Width, vr.Height);
+        }
+        else
+        {
+            viewport = new Rect(-10000, -10000, 20000, 20000);
+        }
+        return (measured, viewport);
+    }
+
+    private void StopPlaylistMorphTrackingCache()
+    {
+        if (_morphLayoutHandler != null && _playlistMorphLiveTarget != null)
+        {
+            try { _playlistMorphLiveTarget.LayoutUpdated -= _morphLayoutHandler; } catch { }
+        }
+        _morphLayoutHandler = null;
+        _morphTrackTransform = null;
+        _morphViewportTransform = null;
+        _morphOverlayTransform = null;
+        _morphViewportScroller = null;
+        _morphCachedLayoutVersion = -1;
+    }
+
+    private void ResetPlaylistMorphVisual()
+    {
+        CompositionTarget.Rendering -= OnPlaylistMorphRendering;
+        CompositionTarget.Rendering -= OnPlaylistMorphTrackingRendering;
+        StopPlaylistMorphTrackingCache();
+        _playlistMorphLiveTarget = null;
+        _playlistMorphLostAtT = -1;
+        _playlistMorphLandDim = 0;
+        _playlistMorphLandFraction = 1;
+        PlaylistMorphScrim.Opacity = 0;
+        PlaylistMorphBorder.BeginAnimation(FrameworkElement.WidthProperty, null);
+        PlaylistMorphBorder.BeginAnimation(FrameworkElement.HeightProperty, null);
+        PlaylistMorphBorder.BeginAnimation(Canvas.LeftProperty, null);
+        PlaylistMorphBorder.BeginAnimation(Canvas.TopProperty, null);
+        PlaylistMorphScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        PlaylistMorphScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        PlaylistMorphScale.ScaleX = 1;
+        PlaylistMorphScale.ScaleY = 1;
+        PlaylistMorphTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        PlaylistMorphTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        PlaylistMorphTranslate.X = 0;
+        PlaylistMorphTranslate.Y = 0;
+        PlaylistMorphBorder.CornerRadius = new CornerRadius(10);
+        PlaylistMorphBorder.Visibility = Visibility.Collapsed;
+        ArtistTransitionGrid.Visibility = Visibility.Visible;
+        ArtistTransitionGrid.Clip = null;
+        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        ArtistTransitionScale.ScaleX = 1;
+        ArtistTransitionScale.ScaleY = 1;
+        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        ArtistTransitionTranslate.X = 0;
+        ArtistTransitionTranslate.Y = 0;
+        ArtistTransitionOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+        ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
+        ArtistTransitionOverlay.Opacity = 1;
+    }
+
+private void ResetPlaylistDetailBody()
+    {
+        if (PlaylistDetailView == null) return;
+        var body = VisualTreeHelper.GetChildrenCount(PlaylistDetailView) > 0
+            ? VisualTreeHelper.GetChild(PlaylistDetailView, 0) as FrameworkElement
+            : null;
+        if (body != null)
+        {
+            body.BeginAnimation(UIElement.OpacityProperty, null);
+            body.Opacity = 1;
+            body.RenderTransform = Transform.Identity;
+        }
+        PlaylistDetailView.BeginAnimation(UIElement.OpacityProperty, null);
+        PlaylistDetailView.Opacity = 1;
+        PlaylistDetailView.RenderTransform = Transform.Identity;
+        PlaylistDetailView.IsHitTestVisible = true;
+    }
+
+    private void CleanupPlaylistHeroAfterForward(bool restoreCard = true)
+    {
+        ResetPlaylistMorphVisual();
+        ResetPlaylistDetailBody();
+        if (PlaylistDetailArtBorder != null)
+        {
+            PlaylistDetailArtBorder.BeginAnimation(UIElement.OpacityProperty, null);
+            PlaylistDetailArtBorder.Opacity = 1;
+        }
+        RestorePlaylistHeroSource();
+        if (restoreCard) RestorePlaylistMorphCard();
+    }
+
+    private void CleanupPlaylistHeroAfterReverse()
+    {
+        CleanupPlaylistHeroAfterForward(restoreCard: false);
+        PlayPlaylistCardLandingSettle();
+        _playlistHeroEntered = false;
+        _playlistOpenedFromPopup = false;
+        _playlistHeroId = -1;
+    }
+
+    private void CleanupPlaylistHero(bool restoreDetailArt)
+    {
+        _playlistHeroGen++;
+        ResetPlaylistMorphVisual();
+        ResetPlaylistDetailBody();
+        if (restoreDetailArt && PlaylistDetailArtBorder != null)
+        {
+            PlaylistDetailArtBorder.BeginAnimation(UIElement.OpacityProperty, null);
+            PlaylistDetailArtBorder.Opacity = 1;
+        }
+        RestorePlaylistHeroSource();
+        RestorePlaylistMorphCard();
+        _playlistHeroEntered = false;
+        _playlistOpenedFromPopup = false;
+        _playlistHeroId = -1;
+    }
+
+    private void RestorePlaylistHeroSource()
+    {
+        if (_playlistHeroSourceTile != null)
+        {
+            _playlistHeroSourceTile.BeginAnimation(UIElement.OpacityProperty, null);
+            _playlistHeroSourceTile.Opacity = 1;
+            _playlistHeroSourceTile = null;
+        }
+        if (_playlistHeroSourceRight != null)
+        {
+            _playlistHeroSourceRight.BeginAnimation(UIElement.OpacityProperty, null);
+            _playlistHeroSourceRight.Opacity = 1;
+            _playlistHeroSourceRight.RenderTransform = Transform.Identity;
+            _playlistHeroSourceRight = null;
+        }
+    }
+
+    private static System.Windows.Media.ImageSource? CapturePlaylistTile(FrameworkElement tile, double targetSize)
+    {
+        if (tile.ActualWidth <= 0 || tile.ActualHeight <= 0) return null;
+        int size = Math.Max(1, (int)Math.Round(targetSize));
+        var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(size, size, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        var dv = new DrawingVisual();
+        var brush = new VisualBrush(tile) { Stretch = Stretch.Fill };
+        using (var ctx = dv.RenderOpen())
+            ctx.DrawRectangle(brush, null, new Rect(0, 0, size, size));
+        rtb.Render(dv);
+        rtb.Freeze();
+        return rtb;
+    }
+
+    private Rect RectInOverlay(FrameworkElement element)
+    {
+        // ArtistTransitionOverlay is NOT an ancestor of the cards (it sits at
+        // the shared parent level, above the popup). TransformToAncestor it
+        // would throw and silently kill every morph. Measure against the
+        // common parent instead, then subtract the overlay's own origin
+        // (zero when stretched full-size, computed for safety).
+        var parent = OverlayParentVisual;
+        var rect = element.TransformToAncestor(parent)
+            .TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
+        var origin = ArtistTransitionOverlay.TransformToAncestor(parent).Transform(new Point(0, 0));
+        return new Rect(rect.X - origin.X, rect.Y - origin.Y, rect.Width, rect.Height);
+    }
+
+    // Home playlist cards scale to 1.03 on hover. The render transform is
+    // baked into TransformToAncestor, so a card that is still hovered when
+    // the flight starts would be measured inflated. Stop the running scale
+    // animations and pin the base value at 1 before measuring.
+    private static void ResetHomeCardHoverScale(FrameworkElement card)
+    {
+        try
+        {
+            if (card.RenderTransform is ScaleTransform scale)
+            {
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                scale.ScaleX = 1;
+                scale.ScaleY = 1;
+            }
+            if (card.RenderTransform is TranslateTransform translate)
+            {
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.Y = 0;
+            }
+            // The Home hover scale now lives on the sibling background layer
+            // (CardBackground), not the card root: reset it there too so the
+            // hero measurement never sees an inflated card.
+            if (FindNamedDescendant(card, "CardBackground") is { } background)
+            {
+                if (background.RenderTransform is ScaleTransform backgroundScale)
+                {
+                    backgroundScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    backgroundScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    backgroundScale.ScaleX = 1;
+                    backgroundScale.ScaleY = 1;
+                }
+                if (background.RenderTransform is TranslateTransform backgroundTranslate)
+                {
+                    backgroundTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                    backgroundTranslate.Y = 0;
+                }
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Detached/read-only transform: measurement falls back unchanged.
+        }
+    }
+
+    private void SuppressHomeEntranceTransforms()
+    {
+        if (HomePageHost != null)
+        {
+            HomePageHost.RenderTransform = Transform.Identity;
+            HomePageHost.BeginAnimation(UIElement.OpacityProperty, null);
+            HomePageHost.Opacity = 1;
+        }
+        if (ContentGrid != null)
+        {
+            ContentGrid.RenderTransform = Transform.Identity;
+            ContentGrid.BeginAnimation(UIElement.OpacityProperty, null);
+            ContentGrid.Opacity = 1;
+        }
+    }
+
+    private static Rect RectRelativeTo(FrameworkElement element, Visual ancestor)
+    {
+        var bounds = element.TransformToAncestor(ancestor)
+            .TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
+        return bounds;
+    }
+
+    private Point ContentOriginInOverlay()
+    {
+        try { return ContentGrid.TransformToAncestor(ArtistTransitionOverlay.Parent as Visual).Transform(new Point(0, 0)); }
+        catch { return new Point(0, 0); }
+    }
+
+    private Visual OverlayParentVisual => (Visual)ArtistTransitionOverlay.Parent;
+
+
+    private static FrameworkElement? FindPlaylistArtTile(DependencyObject root)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is Border border && border.Child is System.Windows.Shapes.Path
+                && border.ActualWidth > 5 && border.ActualHeight > 5
+                && Math.Abs(border.ActualWidth - border.ActualHeight) < 1)
+                return border;
+            var found = FindPlaylistArtTile(child);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static FrameworkElement? FindPlaylistRightPanel(DependencyObject root)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement fe && Grid.GetColumn(fe) == 1)
+                return fe;
+            var found = FindPlaylistRightPanel(child);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static FrameworkElement? FindPlaylistCardById(DependencyObject root, int playlistId)
+    {
+        if (root is FrameworkElement fe && fe.DataContext is PlaylistViewModel pv && pv.Id == playlistId
+            && fe.ActualWidth > 100 && fe.ActualHeight > 5 && fe.IsVisible)
+            return fe;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindPlaylistCardById(VisualTreeHelper.GetChild(root, i), playlistId);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+
     private void PlaylistDetailBack_Click(object sender, RoutedEventArgs e)
     {
+        if (_playlistHeroEntered)
+        {
+            BeginPlaylistReverseHero();
+            return;
+        }
         if (ViewModel is { } vm)
             vm.GoBackCommand.Execute(null);
     }
+
+    // Reverse morph: fade detail body out, restore the Playlists popup when
+    // the playlist was opened from it (fading back in), GoBack to the exact
+    // pre-FullPlayer view (back-stack untouched), then fly the artwork from
+    // the detail square back onto its card tile. Offscreen/missing target
+    // falls back to plain back navigation with all state cleaned up.
+    private void LaunchPlaylistReverseMorph(ImageSource snapshot, Rect destRect, FrameworkElement card, FrameworkElement tile, long gen)
+    {
+        // The restored card may still carry a hover scale from the pointer
+        // landing on it; clear it so the flight lands on the true resting tile.
+        card.UpdateLayout();
+        ResetHomeCardHoverScale(card);
+        var targetRect = RectInOverlay(tile);
+        _playlistHeroSourceTile = tile;
+        tile.BeginAnimation(UIElement.OpacityProperty, null);
+        tile.Opacity = 0;
+
+        _playlistHeroSourceRight = FindPlaylistRightPanel(card);
+        StagePlaylistCardReturn(card, gen);
+
+        _playlistMorphLiveTarget = tile;
+        StartPlaylistMorph(snapshot, destRect, targetRect, TimeSpan.FromMilliseconds(300), reverse: true, fromRadius: 16, toRadius: 10);
+    }
+
+    private void ShowPlaylistMorphTileAt(Rect rect, double radius)
+    {
+        ArtistTransitionGrid.Visibility = Visibility.Collapsed;
+        ArtistTransitionOverlay.Opacity = 1.0;
+        ArtistTransitionOverlay.Visibility = Visibility.Visible;
+        PlaylistMorphBorder.BeginAnimation(FrameworkElement.WidthProperty, null);
+        PlaylistMorphBorder.BeginAnimation(FrameworkElement.HeightProperty, null);
+        PlaylistMorphBorder.BeginAnimation(Canvas.LeftProperty, null);
+        PlaylistMorphBorder.BeginAnimation(Canvas.TopProperty, null);
+        PlaylistMorphScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        PlaylistMorphScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        PlaylistMorphScale.ScaleX = 1;
+        PlaylistMorphScale.ScaleY = 1;
+        PlaylistMorphTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        PlaylistMorphTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        PlaylistMorphTranslate.X = 0;
+        PlaylistMorphTranslate.Y = 0;
+        PlaylistMorphBorder.Visibility = Visibility.Visible;
+        PlaylistMorphBorder.Opacity = 1.0;
+        PlaylistMorphBorder.Width = rect.Width;
+        PlaylistMorphBorder.Height = rect.Height;
+        PlaylistMorphBorder.CornerRadius = new CornerRadius(radius);
+        Canvas.SetLeft(PlaylistMorphBorder, rect.X);
+        Canvas.SetTop(PlaylistMorphBorder, rect.Y);
+        double glyph = rect.Width * (18.0 / 42.0);
+        PlaylistMorphGlyph.Width = glyph;
+        PlaylistMorphGlyph.Height = glyph;
+    }
+
+    private void BeginPlaylistReverseHero()
+    {
+        long gen = _playlistHeroGen;
+        try
+        {
+            var destTile = PlaylistDetailArtBorder;
+            if (destTile == null || destTile.ActualWidth <= 0)
+                throw new InvalidOperationException("playlist detail art not realized");
+            var destRect = RectInOverlay(destTile);
+            var snapshot = CapturePlaylistTile(destTile, destTile.ActualWidth) ?? CaptureElementToBitmap(destTile);
+            if (snapshot == null) throw new InvalidOperationException("playlist detail snapshot failed");
+
+            bool fromPopup = _playlistOpenedFromPopup;
+            int playlistId = _playlistHeroId;
+
+            // No sequential fade wait: the flight launches on this same frame;
+            // the body fade-out below runs concurrently underneath it.
+            var body = PlaylistDetailView != null && VisualTreeHelper.GetChildrenCount(PlaylistDetailView) > 0
+                ? VisualTreeHelper.GetChild(PlaylistDetailView, 0) as FrameworkElement
+                : null;
+            if (body != null)
+            {
+                var fadeOut = MotionTokens.SplineAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(160), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+                body.BeginAnimation(UIElement.OpacityProperty, fadeOut, HandoffBehavior.SnapshotAndReplace);
+            }
+
+            // GoBack FIRST: its CloseTopmostOverlay() prologue would consume
+            // this Back press by merely closing the popup if it were already
+            // open, stranding CurrentView on playlist_detail (blank screen).
+            // Pop to the underlying view, only then reopen the popup.
+            ViewModel?.GoBackCommand.Execute(null);
+
+            if (fromPopup && ViewModel != null)
+            {
+                ViewModel.ShowPlaylistsOverlay = true;
+                PlaylistsOverlayGrid.Opacity = 1;
+                // The popup was collapsed: its UniformGrid has generated no
+                // containers yet. One synchronous layout of the items host
+                // is enough for the target card to exist before measuring.
+                PlaylistsPopupItems.UpdateLayout();
+            }
+            else
+            {
+                // Home entrance may still carry slide/zoom transforms; pin the
+                // resting layout first so the measured target rect is final.
+                SuppressHomeEntranceTransforms();
+                HomePageHost?.UpdateLayout();
+            }
+
+            DependencyObject searchRoot = fromPopup ? (DependencyObject)PlaylistsOverlayGrid : ContentGrid;
+            var card = playlistId >= 0 ? FindPlaylistCardById(searchRoot, playlistId) : null;
+            var tile = card != null ? FindPlaylistArtTile(card) : null;
+            if (card == null || tile == null || tile.ActualWidth <= 0)
+            {
+                CleanupPlaylistHero(restoreDetailArt: false);
+                return;
+            }
+
+            if (card != null && tile != null && tile.ActualWidth > 0)
+            {
+                LaunchPlaylistReverseMorph(snapshot, destRect, card, tile, gen);
+                return;
+            }
+
+            // Popup containers generate asynchronously on first show: hold the
+            // flying tile at the detail rect (no flicker gap) and retry the
+            // measurement at Loaded priority once layout has realized cards.
+            ShowPlaylistMorphTileAt(destRect, 12);
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (gen != _playlistHeroGen) return;
+                if (!fromPopup)
+                {
+                    SuppressHomeEntranceTransforms();
+                    HomePageHost?.UpdateLayout();
+                }
+                PlaylistsOverlayGrid.UpdateLayout();
+                PlaylistsPopupItems.UpdateLayout();
+                var retryCard = playlistId >= 0 ? FindPlaylistCardById(searchRoot, playlistId) : null;
+                var retryTile = retryCard != null ? FindPlaylistArtTile(retryCard) : null;
+                if (retryCard == null || retryTile == null || retryTile.ActualWidth <= 0)
+                {
+                    CleanupPlaylistHero(restoreDetailArt: false);
+                    return;
+                }
+                LaunchPlaylistReverseMorph(snapshot, destRect, retryCard, retryTile, gen);
+            }));
+            return;
+        }
+        catch (Exception ex)
+        {
+            LogHelper.LogInfo($"PlaylistHero reverse fallback: {ex.Message}");
+            bool wasFromPopup = _playlistOpenedFromPopup;
+            CleanupPlaylistHero(restoreDetailArt: false);
+            ViewModel?.GoBackCommand.Execute(null);
+            if (wasFromPopup && ViewModel != null)
+            {
+                ViewModel.ShowPlaylistsOverlay = true;
+                PlaylistsPopupItems.UpdateLayout();
+            }
+        }
+    }
+
+    private System.ComponentModel.ICollectionView? _playlistAddSongsView;
+
+    private async void PlaylistDetailAddSongs_Click(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel is not { CurrentPlaylistId: > 0 } viewModel) return;
+
+        var availableTracks = await viewModel.GetPlaylistDetailAddableTracksAsync();
+        if (availableTracks.Count == 0)
+        {
+            viewModel.ShowStatusBar("No library songs are available to add.");
+            return;
+        }
+
+        _playlistAddSongsView = System.Windows.Data.CollectionViewSource.GetDefaultView(availableTracks);
+        _playlistAddSongsView.Filter = null;
+        PlaylistAddSongsList.ItemsSource = _playlistAddSongsView;
+        PlaylistAddSongsList.SelectedItems.Clear();
+        PlaylistAddSongsSearch.Text = string.Empty;
+        PlaylistAddSongsSearchHint.Visibility = Visibility.Visible;
+        UpdatePlaylistAddSongsCount();
+        PlaylistAddSongsOverlay.Visibility = Visibility.Visible;
+        PlaylistAddSongsSearch.Focus();
+    }
+
+    private void HidePlaylistAddSongsOverlay()
+    {
+        PlaylistAddSongsOverlay.Visibility = Visibility.Collapsed;
+        PlaylistAddSongsList.SelectedItems.Clear();
+        PlaylistAddSongsList.ItemsSource = null;
+        _playlistAddSongsView = null;
+        UpdatePlaylistAddSongsCount();
+    }
+
+    private void UpdatePlaylistAddSongsCount()
+    {
+        int selected = PlaylistAddSongsList.SelectedItems.Count;
+        int total = _playlistAddSongsView?.Cast<object>().Count() ?? 0;
+        PlaylistAddSongsCount.Text = $"{selected} of {total} selected";
+        PlaylistAddSongsAddButton.IsEnabled = selected > 0;
+    }
+
+    private void PlaylistAddSongsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        => UpdatePlaylistAddSongsCount();
+
+    private void PlaylistAddSongsSearch_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        string query = PlaylistAddSongsSearch.Text.Trim();
+        PlaylistAddSongsSearchHint.Visibility = query.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_playlistAddSongsView is null) return;
+
+        // Drop selections that may become hidden by the new filter.
+        PlaylistAddSongsList.SelectedItems.Clear();
+        _playlistAddSongsView.Filter = query.Length == 0 ? null : item =>
+        {
+            if (item is not MusicTrack track) return false;
+            static bool Has(string? text, string needle) =>
+                !string.IsNullOrEmpty(text) && text.Contains(needle, StringComparison.OrdinalIgnoreCase);
+            return Has(track.Title, query) || Has(track.Artist, query) || Has(track.Album, query);
+        };
+        UpdatePlaylistAddSongsCount();
+    }
+
+    private void PlaylistAddSongsAdd_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = PlaylistAddSongsList.SelectedItems.OfType<MusicTrack>().ToList();
+        if (selected.Count == 0) return;
+        ViewModel?.AddTracksToCurrentPlaylist(selected);
+        HidePlaylistAddSongsOverlay();
+    }
+
+    private void PlaylistAddSongsClose_Click(object sender, RoutedEventArgs e)
+        => HidePlaylistAddSongsOverlay();
+
+    private void PlaylistAddSongsBackdrop_Click(object sender, MouseButtonEventArgs e)
+        => HidePlaylistAddSongsOverlay();
 
     private void PlaylistDetailTrack_Click(object sender, MouseButtonEventArgs e)
     {
@@ -2914,14 +4625,46 @@ InitializeComponent();
 
     private void PlaylistDetailContextPlay_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { DataContext: MusicTrack vm } } })
-            ViewModel?.PlayTrackCommand.Execute(vm);
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.PlayTrackCommand.Execute(track);
     }
 
     private void PlaylistDetailContextRemove_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { DataContext: MusicTrack vm } } })
-            ViewModel?.RemoveTrackFromPlaylistCommand.Execute(vm);
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.RemoveTrackFromPlaylistCommand.Execute(track);
+    }
+
+    private void TrackContextPlay_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.PlayTrackCommand.Execute(track);
+    }
+
+    private void TrackContextPlayNext_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.PlayNextCommand.Execute(track);
+    }
+
+    private void TrackContextAddToQueue_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.AddToQueueCommand.Execute(track);
+    }
+
+    private void TrackContextFavorite_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.ToggleFavoriteForTrack(track);
+    }
+
+    private static T? GetContextMenuDataContext<T>(object sender) where T : class
+    {
+        if (sender is not MenuItem menuItem) return null;
+        var contextMenu = menuItem.Parent as ContextMenu
+            ?? ItemsControl.ItemsControlFromItemContainer(menuItem) as ContextMenu;
+        return (contextMenu?.PlacementTarget as FrameworkElement)?.DataContext as T;
     }
 
 
@@ -2940,6 +4683,9 @@ InitializeComponent();
                 break;
             case "genre_detail":
                 GenreDetailBack_Click(sender, e);
+                break;
+            case "playlist_detail":
+                PlaylistDetailBack_Click(sender, e);
                 break;
             case "theme_edit":
                 ViewModel?.CancelThemeEditCommand.Execute(null);
@@ -2964,8 +4710,8 @@ InitializeComponent();
 
     private void GenreDetailContextPlay_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { DataContext: MusicTrack vm } } })
-            ViewModel?.PlayTrackCommand.Execute(vm);
+        if (GetContextMenuDataContext<MusicTrack>(sender) is { } track)
+            ViewModel?.PlayTrackCommand.Execute(track);
     }
 
     private void AddGenreToPlaylist_Click(object sender, RoutedEventArgs e)
@@ -2977,24 +4723,758 @@ InitializeComponent();
         }
     }
 
+
+    private void AlbumCover_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe) return;
+        void ApplyClip()
+        {
+            if (fe.ActualWidth <= 0 || fe.ActualHeight <= 0) return;
+            var rect = new Rect(0, 0, fe.ActualWidth, fe.ActualHeight);
+            if (fe.Clip is RectangleGeometry clip)
+            {
+                // Reuse the existing geometry (mirrors CircleClip): a fresh
+                // RectangleGeometry per SizeChanged allocates and re-invalidates
+                // the clip even when the size did not actually move.
+                if (clip.Rect != rect) clip.Rect = rect;
+                return;
+            }
+            fe.Clip = new RectangleGeometry(rect, 12, 12);
+        }
+        ApplyClip();
+        if (!Equals(fe.Tag, "album-cover-clip"))
+        {
+            fe.Tag = "album-cover-clip";
+            fe.SizeChanged += (_, _) => ApplyClip();
+        }
+    }
+
+    // Unified library-card hover: root scale 1.03 / 0.985 / 1.0 plus glass
+    // brightening. Text stays crisp (Ideal formatting, no cache/effect).
+    private void LibraryCard_MouseEnter(object sender, MouseEventArgs e)
+    {
+        // Cards sweep under a stationary cursor while scrolling; starting a
+        // hover scale/glow animation for each one they cross only forces
+        // per-frame re-renders mid-burst. Leave still resets unconditionally,
+        // so a card hovered before the burst cannot get stuck scaled.
+        if (AlbumArtLoader.ScrollingActive) return;
+        if (sender is not FrameworkElement fe) return;
+        Panel.SetZIndex(fe, 10);
+        AnimateLibraryCardScale(fe, 1.03);
+        AnimateLibraryCardGlow(fe, hovered: true);
+    }
+
+    private void LibraryCard_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is not FrameworkElement fe) return;
+        Panel.SetZIndex(fe, 0);
+        AnimateLibraryCardScale(fe, 1.0);
+        AnimateLibraryCardGlow(fe, hovered: false);
+    }
+
+    private void LibraryCard_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement fe) return;
+        Panel.SetZIndex(fe, 10);
+        AnimateLibraryCardScale(fe, 0.985);
+    }
+
+    private void LibraryCard_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement fe) return;
+        AnimateLibraryCardScale(fe, fe.IsMouseOver ? 1.03 : 1.0);
+    }
+
+    private static IEnumerable<FrameworkElement> GetCardScaleLayers(FrameworkElement card)
+    {
+        if (FindNamedDescendant(card, "CardBackground") is { } background)
+            yield return background;
+        if (FindNamedDescendant(card, "CardArtwork") is { } artwork)
+            yield return artwork;
+    }
+
+    // Unified hover scale on the card ROOT (1.03 hover / 0.985 press / 1.0
+    // leave) with RenderTransformOrigin 0.5,0.5. No DropShadowEffect and no
+    // BitmapCache on the root; the leave animation snaps to exact 1.0 so
+    // text returns razor-sharp with no residual fractional scale.
+    private static void AnimateLibraryCardScale(FrameworkElement element, double target)
+    {
+        try
+        {
+            if (element.RenderTransform is not ScaleTransform scale)
+            {
+                element.RenderTransform = scale = new ScaleTransform(1, 1);
+                element.RenderTransformOrigin = new Point(0.5, 0.5);
+            }
+            element.CacheMode = null;
+            var duration = TimeSpan.FromMilliseconds(200);
+            var animX = MotionTokens.SplineAnimation(scale.ScaleX, target, duration, 0.22, 1.0, 0.36, 1.0);
+            var animY = MotionTokens.SplineAnimation(scale.ScaleY, target, duration, 0.22, 1.0, 0.36, 1.0);
+            if (Math.Abs(target - 1.0) < 0.001)
+            {
+                // Exact snap on leave: never leave a residual 0.9999/1.0001.
+                animX.Completed += (_, _) => SnapScaleToIdentity(scale);
+                animY.Completed += (_, _) => SnapScaleToIdentity(scale);
+            }
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, animX, HandoffBehavior.SnapshotAndReplace);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, animY, HandoffBehavior.SnapshotAndReplace);
+        }
+        catch { }
+    }
+
+    private static void SnapScaleToIdentity(ScaleTransform scale)
+    {
+        try
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = 1;
+            scale.ScaleY = 1;
+        }
+        catch (InvalidOperationException) { }
+    }
+
+    private static readonly Brush LibraryCardHoverBorderBrush = CreateHoverBorderGradient();
+    private static readonly Brush LibraryCardHoverBackgroundBrush = CreateHoverBackground();
+
+    private static Brush CreateHoverBorderGradient()
+    {
+        var brush = new LinearGradientBrush(
+            Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF),
+            Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF),
+            new Point(0.5, 0),
+            new Point(0.5, 1));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Brush CreateHoverBackground()
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(0x2A, 0xFF, 0xFF, 0xFF));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static void AnimateLibraryCardGlow(FrameworkElement element, bool hovered)
+    {
+        if (element is not Border border) return;
+        try
+        {
+            // Glow the named background sibling when present (its brushes are
+            // the card surface); the root Border is now a transparent host.
+            var surface = FindNamedDescendant(border, "CardBackground") as Border ?? border;
+            if (surface.Tag is not ValueTuple<Brush, Brush> originals)
+            {
+                // Cards without a filled surface (artist/album covers) have no
+                // glass border to glow; only bail when the background is absent.
+                if (surface.Background is not SolidColorBrush) return;
+                originals = (surface.BorderBrush, surface.Background);
+                surface.Tag = originals;
+            }
+            if (hovered)
+            {
+                surface.BorderBrush = LibraryCardHoverBorderBrush;
+                surface.Background = LibraryCardHoverBackgroundBrush;
+            }
+            else
+            {
+                surface.BorderBrush = originals.Item1;
+                surface.Background = originals.Item2;
+            }
+        }
+        catch { }
+    }
+
+    private static void ResetLibraryCardHoverScale(FrameworkElement? card)
+    {
+        if (card == null) return;
+        try
+        {
+            if (card.RenderTransform is ScaleTransform scale)
+            {
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                scale.ScaleX = 1;
+                scale.ScaleY = 1;
+            }
+            // Hover is now a TranslateTransform lift: reset it to exact 0.
+            if (card.RenderTransform is TranslateTransform translate)
+            {
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.Y = 0;
+            }
+            // A bitmap cache on a text-bearing card blurs its text; never
+            // leave one behind from any hover/flight path.
+            card.CacheMode = null;
+            foreach (var layer in GetCardScaleLayers(card))
+            {
+                if (layer.RenderTransform is ScaleTransform layerScale)
+                {
+                    layerScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    layerScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    layerScale.ScaleX = 1;
+                    layerScale.ScaleY = 1;
+                }
+                layer.CacheMode = null;
+            }
+            Panel.SetZIndex(card, 0);
+        }
+        catch { }
+    }
+
+
+    private readonly List<FrameworkElement> _activeFlipContainers = new();
+    private readonly Dictionary<FrameworkElement, (double Dx, double Dy, double Sx, double Sy)> _activeFlipFlights = new();
+    private long _activeFlipStartTicks;
+    private ItemsControl? _activeFlipItemsControl;
+    private static readonly CubicEase FlipEase = CreateFrozenFlipEase();
+
+    private static CubicEase CreateFrozenFlipEase()
+    {
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        ease.Freeze();
+        return ease;
+    }
+
+    private static IEnumerable<VirtualizingBalancedPanel> CollectBalancedPanels(DependencyObject root)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is VirtualizingBalancedPanel panel) yield return panel;
+            foreach (var nested in CollectBalancedPanels(child)) yield return nested;
+        }
+    }
+
+    private void AttachGridTransitions()
+    {
+        foreach (var scroller in new[] { SongsGridScroller, FoldersScroll, FoldersPageScroll, FolderDetailGridScroll, ArtistsSearchScroll, AlbumsScroll, GenresScroll })
+        {
+            if (scroller == null) continue;
+            scroller.SizeChanged += (_, _) =>
+            {
+                if (_sidebarAnimInProgress || !scroller.IsVisible) return;
+                var items = FindVisualChild<ItemsControl>(scroller);
+                var panel = items != null ? FindVisualChild<VirtualizingBalancedPanel>(items) : null;
+                if (items == null || panel == null) return;
+                ScheduleTrackGridResizeFlip(scroller, items, panel);
+            };
+        }
+    }
+
+    private (ScrollViewer? Scroller, ItemsControl? Items, VirtualizingBalancedPanel? Panel, bool IsTrackGroup) FindActiveCollectionGrid()
+    {
+        foreach (var scroller in new[] { SongsGridScroller, FoldersScroll, FoldersPageScroll, FolderDetailGridScroll })
+        {
+            if (scroller != null && scroller.IsVisible)
+            {
+                var items = FindVisualChild<ItemsControl>(scroller);
+                var panel = items != null ? FindVisualChild<VirtualizingBalancedPanel>(items) : null;
+                if (items != null && panel != null)
+                    return (scroller, items, panel, true);
+            }
+        }
+        foreach (var scroller in new[] { ArtistsSearchScroll, AlbumsScroll, GenresScroll })
+        {
+            if (scroller != null && scroller.IsVisible)
+            {
+                var items = FindVisualChild<ItemsControl>(scroller);
+                var panel = items != null ? FindVisualChild<VirtualizingBalancedPanel>(items) : null;
+                if (items != null && panel != null)
+                    return (scroller, items, panel, false);
+            }
+        }
+        return (null, null, null, false);
+    }
+
+    private double ResolveCollectionTargetAvailableWidth(ScrollViewer scroller, double targetColW, out double targetOuterWidth)
+    {
+        double itemsChrome = 0d;
+        if (FindVisualChild<ItemsControl>(scroller) is { } items)
+            itemsChrome = items.Margin.Left + items.Margin.Right + items.Padding.Left + items.Padding.Right;
+
+        if (scroller.IsVisible && scroller.ActualWidth > 0 && SidebarColumn != null && SidebarColumn.ActualWidth > 0)
+        {
+            double currentViewport = scroller.ViewportWidth > 0
+                ? scroller.ViewportWidth
+                : Math.Max(32d, scroller.ActualWidth - scroller.Padding.Left - scroller.Padding.Right - scroller.BorderThickness.Left - scroller.BorderThickness.Right);
+            double deltaColW = targetColW - SidebarColumn.ActualWidth;
+            targetOuterWidth = Math.Max(32d, currentViewport - deltaColW);
+            return Math.Max(32d, targetOuterWidth - itemsChrome);
+        }
+
+        double shellWidth = RootBorder?.ActualWidth ?? ActualWidth;
+        double outerW = Math.Max(32d, shellWidth - targetColW);
+        double scrollerChrome = scroller.Margin.Left + scroller.Margin.Right
+            + scroller.Padding.Left + scroller.Padding.Right
+            + scroller.BorderThickness.Left + scroller.BorderThickness.Right;
+        double scrollbarInset = scroller.ComputedVerticalScrollBarVisibility == Visibility.Visible && scroller.ActualWidth > scroller.ViewportWidth
+            ? Math.Max(0d, scroller.ActualWidth - scroller.ViewportWidth - scroller.Padding.Left - scroller.Padding.Right - scroller.BorderThickness.Left - scroller.BorderThickness.Right)
+            : 0d;
+        targetOuterWidth = Math.Max(32d, outerW - scrollerChrome - scrollbarInset);
+        return Math.Max(32d, targetOuterWidth - itemsChrome);
+    }
+
+    /// <summary>Stops a card's flip clocks and removes its transform/cache.
+    /// Used for containers culled outside the viewport.</summary>
+    private static void ClearContainerFlipTransform(FrameworkElement container)
+    {
+        if (container.RenderTransform is TransformGroup group)
+        {
+            foreach (var child in group.Children)
+            {
+                if (child is ScaleTransform scale)
+                {
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                }
+                else if (child is TranslateTransform translate)
+                {
+                    translate.BeginAnimation(TranslateTransform.XProperty, null);
+                    translate.BeginAnimation(TranslateTransform.YProperty, null);
+                }
+            }
+        }
+        container.RenderTransform = null;
+        container.CacheMode = null;
+    }
+
+    private void ResetActiveTrackGridFlip()
+    {
+        foreach (var container in _activeFlipContainers)
+        {
+            if (container.RenderTransform is TransformGroup tg && tg.Children.Count >= 2)
+            {
+                if (tg.Children[0] is ScaleTransform st)
+                {
+                    st.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    st.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    st.ScaleX = 1d;
+                    st.ScaleY = 1d;
+                }
+                if (tg.Children[1] is TranslateTransform tt)
+                {
+                    tt.BeginAnimation(TranslateTransform.XProperty, null);
+                    tt.BeginAnimation(TranslateTransform.YProperty, null);
+                    tt.X = 0d;
+                    tt.Y = 0d;
+                }
+            }
+            container.RenderTransform = null;
+            container.CacheMode = null;
+        }
+        _activeFlipContainers.Clear();
+        _activeFlipFlights.Clear();
+        _activeFlipStartTicks = 0;
+        if (_activeFlipItemsControl != null)
+        {
+            if (!double.IsNaN(_activeFlipItemsControl.Width))
+                _activeFlipItemsControl.Width = double.NaN;
+            _activeFlipItemsControl.HorizontalAlignment = HorizontalAlignment.Stretch;
+            _activeFlipItemsControl = null;
+        }
+    }
+
+    private void ScheduleTrackGridResizeFlip(ScrollViewer scroller, ItemsControl itemsControl, VirtualizingBalancedPanel panel)
+    {
+        if (_sidebarAnimInProgress) return;
+        // Direct pipeline: no debounce/throttle timers, no pending state.
+        // StartTrackGridFlip neutralises any in-flight transforms itself, so
+        // repeated size changes simply retarget one clean pass.
+        double targetColW = (ViewModel?.IsDrawerOpen ?? false) ? 232d : 68d;
+        StartTrackGridFlip(scroller, itemsControl, panel, targetColW);
+    }
+
+    private void StartTrackGridFlip(ScrollViewer scroller, ItemsControl itemsControl, VirtualizingBalancedPanel panel, double targetColW)
+    {
+        if (!scroller.IsVisible || panel.Children.Count == 0 || itemsControl.Items.Count == 0)
+        {
+            ResetActiveTrackGridFlip();
+            return;
+        }
+
+        double targetAvailable = ResolveCollectionTargetAvailableWidth(scroller, targetColW, out double targetOuterWidth);
+        if (!_sidebarAnimInProgress)
+        {
+            int targetCols = panel.ComputeTargetColumnCount(targetAvailable);
+            int curCols = panel.CurrentColumnCount;
+            if (targetCols == curCols && itemsControl.ActualWidth > 0 && Math.Abs(targetOuterWidth - itemsControl.ActualWidth) < 1.0)
+            {
+                ResetActiveTrackGridFlip();
+                return;
+            }
+        }
+
+        // ALWAYS neutralise every in-flight transform first, including
+        // containers a previous capture skipped: a stale offset surviving
+        // into the capture corrupts FIRST and reads as mid-page jumps and
+        // cards bunching at the edges. No forced UpdateLayout yet:
+        // TransformToAncestor reads live positions below. This pipeline is
+        // synchronous - no generation tokens, nothing aborts mid-pass.
+        ResetActiveTrackGridFlip();
+        foreach (var child in panel.Children.OfType<FrameworkElement>())
+            ClearContainerFlipTransform(child);
+
+        double viewH = scroller.ViewportHeight > 0 ? scroller.ViewportHeight : scroller.ActualHeight;
+        var firstRects = new List<(FrameworkElement Container, int Index, Rect FirstRect)>();
+        // Scroll anchor: topmost genuinely visible item + its viewport Y.
+        // After the column count changes, the pixel offset alone would clamp
+        // to the shrunk extent (scrollbar jumps to bottom near the end and
+        // mid-page items get recycled away). Restoring the anchor item to
+        // the same viewport Y keeps the same cards realized for LAST.
+        int anchorIndex = -1;
+        double anchorLocalY = 0;
+        foreach (var child in panel.Children.OfType<FrameworkElement>())
+        {
+            if (child.ActualWidth <= 0 || child.ActualHeight <= 0) continue;
+            // Capture EVERY realized container - no viewport culling: the
+            // panel only realizes the visible window (+cache rows) anyway.
+            try
+            {
+                // Transforms are neutralised above, so this is the true
+                // layout slot in viewport coordinates (scroll transform
+                // included). Never add flight deltas on top.
+                Point p = child.TransformToAncestor(scroller).Transform(new Point(0, 0));
+                double curW = child.ActualWidth;
+                double curH = child.ActualHeight;
+                int itemIndex = itemsControl.ItemContainerGenerator.IndexFromContainer(child);
+                var rect = new Rect(p.X, p.Y, curW, curH);
+                firstRects.Add((child, itemIndex, rect));
+                if (anchorIndex < 0 && itemIndex >= 0 && p.Y < viewH && p.Y + curH > 0)
+                {
+                    anchorIndex = itemIndex;
+                    anchorLocalY = p.Y;
+                }
+            }
+            catch { }
+        }
+        if (firstRects.Count == 0) return;
+
+        // 2. LAST: solve and arrange at exact target width once.
+        _activeFlipItemsControl = itemsControl;
+        double currentViewportWidth = scroller.ViewportWidth > 0 ? scroller.ViewportWidth : scroller.ActualWidth;
+        if (targetOuterWidth > currentViewportWidth)
+        {
+            itemsControl.HorizontalAlignment = HorizontalAlignment.Left;
+            itemsControl.Width = targetOuterWidth;
+        }
+        else if (!double.IsNaN(itemsControl.Width))
+        {
+            // Release a pin left by an earlier flip: resize flips have no
+            // completion callback, so a stale Width survived and the grid
+            // stayed at the old column count until a sidebar settle cleared it.
+            itemsControl.Width = double.NaN;
+            itemsControl.HorizontalAlignment = HorizontalAlignment.Stretch;
+        }
+        // Register the scroll anchor BEFORE the relayout: the panel applies
+        // it inside its own MeasureOverride (after Solve, under the new
+        // column count), so the realized range is computed directly at the
+        // anchored offset in this single pass. Scrolling after layout made
+        // the first pass recycle shifting cards and re-realize them after -
+        // the vanish/reappear flicker on column-count changes.
+        if (anchorIndex >= 0)
+            panel.SetPendingAnchorOffset(anchorIndex, anchorLocalY);
+        panel.SetTransitionFrozen(false, targetAvailable, relayout: true);
+        panel.InvalidateMeasure();
+        panel.InvalidateArrange();
+        itemsControl.UpdateLayout();
+        if (_sidebarAnimInProgress)
+            panel.SetTransitionFrozen(true, targetAvailable, relayout: false);
+        else
+            panel.SetTransitionFrozen(false, double.NaN, relayout: false);
+        // One settled layout with the anchor committed before LAST is read.
+        scroller.UpdateLayout();
+
+        // 3. INVERT & PLAY: pure TransformGroup (ScaleTransform + TranslateTransform) on visible containers.
+        _activeFlipStartTicks = Stopwatch.GetTimestamp();
+        var duration = TimeSpan.FromMilliseconds(240);
+        foreach (var (container, capturedIndex, firstRect) in firstRects)
+        {
+            if (container.ActualWidth <= 0 || container.ActualHeight <= 0) continue;
+            // The container may have been recycled to a different item
+            // during relayout: never animate a seat it no longer holds.
+            if (capturedIndex >= 0
+                && itemsControl.ItemContainerGenerator.IndexFromContainer(container) != capturedIndex)
+                continue;
+            Rect lastRect;
+            try
+            {
+                Point p = container.TransformToAncestor(scroller).Transform(new Point(0, 0));
+                lastRect = new Rect(p.X, p.Y, container.ActualWidth, container.ActualHeight);
+            }
+            catch { continue; }
+            // Both reads must be genuine: finite, non-empty, and from the
+            // exact same captured index (checked above).
+            if (!double.IsFinite(firstRect.X) || !double.IsFinite(firstRect.Y)
+                || !double.IsFinite(lastRect.X) || !double.IsFinite(lastRect.Y)
+                || firstRect.Width <= 1 || firstRect.Height <= 1
+                || !double.IsFinite(firstRect.Width) || !double.IsFinite(firstRect.Height)
+                || lastRect.Width <= 1 || lastRect.Height <= 1
+                || !double.IsFinite(lastRect.Width) || !double.IsFinite(lastRect.Height))
+                continue;
+            // No culling, no crazy-wrap guards, no delta clamping: every
+            // captured container animates from its captured First to its
+            // settled Last. Containers newly realized during the layout pass
+            // are not in firstRects and stay at identity.
+            double dx = firstRect.X - lastRect.X;
+            double dy = firstRect.Y - lastRect.Y;
+            // Per-kind scale: fixed-height rectangular Track/Folder cards
+            // animate ONLY ScaleX (sy = 1 always - uniform sy stretched them
+            // vertically and bounced back); aspect-scaled Artist/Album/Genre
+            // cards scale both axes by the exact rect ratios. Origin is pinned
+            // to (0,0) below and the group is Scale-then-Translate, so dx/dy
+            // from the top-left corners map 1:1 with zero drift.
+            bool isFixedHeightCard =
+                ReferenceEquals(scroller, SongsGridScroller)
+                || ReferenceEquals(scroller, FoldersScroll)
+                || ReferenceEquals(scroller, FoldersPageScroll)
+                || ReferenceEquals(scroller, FolderDetailGridScroll);
+            double sx = lastRect.Width > 0
+                ? Math.Clamp(firstRect.Width / lastRect.Width, 0.2d, 5d)
+                : 1d;
+            double sy = isFixedHeightCard
+                ? 1d
+                : (lastRect.Height > 0 ? Math.Clamp(firstRect.Height / lastRect.Height, 0.2d, 5d) : sx);
+            if (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5 && Math.Abs(sx - 1d) < 0.005 && Math.Abs(sy - 1d) < 0.005)
+                continue;
+
+            // Strict single active clock per card: stop any previous
+            // scale/translate animations before installing the new group, so a
+            // collapse clock can never keep finishing during the expand.
+            if (container.RenderTransform is TransformGroup oldGroup)
+            {
+                foreach (var oldChild in oldGroup.Children)
+                {
+                    if (oldChild is ScaleTransform oldScale)
+                    {
+                        oldScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                        oldScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    }
+                    else if (oldChild is TranslateTransform oldTranslate)
+                    {
+                        oldTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+                        oldTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                    }
+                }
+            }
+
+            var scale = new ScaleTransform(sx, sy);
+            var translate = new TranslateTransform(dx, dy);
+            var group = new TransformGroup();
+            group.Children.Add(scale);
+            group.Children.Add(translate);
+            container.RenderTransformOrigin = new Point(0, 0);
+            container.RenderTransform = group;
+            // No BitmapCache churn: attaching/removing a cached surface on
+            // every toggle was a measurable frame cost, and the cached raster
+            // could lag the animated transform.
+
+            var animX = new DoubleAnimation(dx, 0d, duration) { EasingFunction = FlipEase };
+            var animY = new DoubleAnimation(dy, 0d, duration) { EasingFunction = FlipEase };
+            Timeline.SetDesiredFrameRate(animX, 120);
+            Timeline.SetDesiredFrameRate(animY, 120);
+            animX.Freeze();
+            animY.Freeze();
+
+            translate.BeginAnimation(TranslateTransform.XProperty, animX);
+            translate.BeginAnimation(TranslateTransform.YProperty, animY);
+            if (Math.Abs(sx - 1d) >= 0.005)
+            {
+                var animSx = new DoubleAnimation(sx, 1d, duration) { EasingFunction = FlipEase };
+                Timeline.SetDesiredFrameRate(animSx, 120);
+                animSx.Freeze();
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, animSx);
+            }
+            if (Math.Abs(sy - 1d) >= 0.005)
+            {
+                var animSy = new DoubleAnimation(sy, 1d, duration) { EasingFunction = FlipEase };
+                Timeline.SetDesiredFrameRate(animSy, 120);
+                animSy.Freeze();
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, animSy);
+            }
+            _activeFlipContainers.Add(container);
+            _activeFlipFlights[container] = (dx, dy, sx, sy);
+        }
+
+        // Newly revealed cards (column-count change wakes rows that were
+        // below/above the old viewport, so they were never in First) rise
+        // into place with the rest of the grid instead of popping in:
+        // below-range items start one row lower, above-range one row higher,
+        // both on the same 240ms ease with identity scale.
+        var capturedIndices = new HashSet<int>();
+        int minCaptured = int.MaxValue, maxCaptured = int.MinValue;
+        foreach (var (_, capturedIndex, _) in firstRects)
+        {
+            if (capturedIndex < 0) continue;
+            capturedIndices.Add(capturedIndex);
+            minCaptured = Math.Min(minCaptured, capturedIndex);
+            maxCaptured = Math.Max(maxCaptured, capturedIndex);
+        }
+        if (capturedIndices.Count > 0)
+        {
+            foreach (var container in panel.Children.OfType<FrameworkElement>())
+            {
+                if (container.ActualWidth <= 0 || container.ActualHeight <= 0) continue;
+                int itemIndex = itemsControl.ItemContainerGenerator.IndexFromContainer(container);
+                if (itemIndex < 0 || capturedIndices.Contains(itemIndex)) continue;
+                bool below = itemIndex > maxCaptured;
+                if (!below && itemIndex > minCaptured) continue; // inside range: captured or recycled-empty
+                Rect lastRect;
+                try
+                {
+                    Point p = container.TransformToAncestor(scroller).Transform(new Point(0, 0));
+                    lastRect = new Rect(p.X, p.Y, container.ActualWidth, container.ActualHeight);
+                }
+                catch { continue; }
+                if (lastRect.Width <= 1 || lastRect.Height <= 1
+                    || !double.IsFinite(lastRect.X) || !double.IsFinite(lastRect.Y))
+                    continue;
+                if (viewH > 0 && (lastRect.Bottom < 0 || lastRect.Top > viewH)) continue;
+                double rise = Math.Max(container.ActualHeight, 1d);
+                double startDy = below ? rise : -rise;
+                ClearContainerFlipTransform(container);
+                var scale = new ScaleTransform(1d, 1d);
+                var translate = new TranslateTransform(0d, startDy);
+                var group = new TransformGroup();
+                group.Children.Add(scale);
+                group.Children.Add(translate);
+                container.RenderTransformOrigin = new Point(0, 0);
+                container.RenderTransform = group;
+                var animY = new DoubleAnimation(startDy, 0d, duration) { EasingFunction = FlipEase };
+                Timeline.SetDesiredFrameRate(animY, 120);
+                animY.Freeze();
+                translate.BeginAnimation(TranslateTransform.YProperty, animY);
+                _activeFlipContainers.Add(container);
+                _activeFlipFlights[container] = (0d, startDy, 1d, 1d);
+            }
+        }
+    }
+
+    private void ResetAllCollectionGridOpacityAndCache()
+    {
+        foreach (var scroller in new[] { SongsGridScroller, FoldersScroll, FoldersPageScroll, FolderDetailGridScroll, ArtistsSearchScroll, AlbumsScroll, GenresScroll })
+        {
+            if (scroller == null) continue;
+            scroller.BeginAnimation(UIElement.OpacityProperty, null);
+            scroller.Opacity = 1d;
+            scroller.CacheMode = null;
+            var items = FindVisualChild<ItemsControl>(scroller);
+            if (items != null)
+            {
+                items.BeginAnimation(UIElement.OpacityProperty, null);
+                items.Opacity = 1d;
+                items.CacheMode = null;
+            }
+        }
+    }
+
+    private void ResetAllGridTransitionStates()
+    {
+        ResetActiveTrackGridFlip();
+        ResetAllCollectionGridOpacityAndCache();
+        foreach (var scroller in new[] { SongsGridScroller, FoldersScroll, FoldersPageScroll, FolderDetailGridScroll, ArtistsSearchScroll, AlbumsScroll, GenresScroll })
+        {
+            if (scroller == null) continue;
+            var items = FindVisualChild<ItemsControl>(scroller);
+            if (items != null)
+            {
+                if (!double.IsNaN(items.Width))
+                    items.Width = double.NaN;
+                items.HorizontalAlignment = HorizontalAlignment.Stretch;
+                var panel = FindVisualChild<VirtualizingBalancedPanel>(items);
+                panel?.SetTransitionFrozen(false, double.NaN, relayout: true);
+            }
+        }
+    }
+
     private void TrackRow_Click(object sender, MouseButtonEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: MusicTrack dataContext })
             ViewModel?.PlayTrackCommand.Execute(dataContext);
     }
 
+    /// <summary>Grid cards reuse the exact same full track menu as the list
+    /// view's ⋮ button (single source: ShowTrackContextMenu).</summary>
+    private void TrackCard_RightClick(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: MusicTrack track } anchor)
+        {
+            e.Handled = true;
+            ShowTrackContextMenu(track, anchor, nowPlaying: false);
+        }
+    }
+
+    /// <summary>Returning from a detail route can leave the virtualized grid
+    /// without a measured viewport (blank until scrolled): force a layout pass
+    /// as soon as the grid becomes visible.</summary>
+    private void LibraryGridItems_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is not true || sender is not FrameworkElement element) return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            element.InvalidateMeasure();
+            element.InvalidateArrange();
+            element.UpdateLayout();
+            if (element.Parent is ScrollViewer scroller)
+            {
+                scroller.InvalidateMeasure();
+                scroller.InvalidateArrange();
+                scroller.UpdateLayout();
+            }
+        }));
+    }
+
+    /// <summary>Added Folders root tables: run the same column-width sync the
+    /// header runs on column visibility toggles, as soon as the table becomes
+    /// visible, so Title/Artists/Album/Genres/Year start at their balanced
+    /// widths instead of Title absorbing the whole row.</summary>
+    private void FoldersRootList_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is not true || sender is not TrackTableView view) return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (!view.IsVisible || view.ActualWidth <= 0) return;
+            view.Header?.UpdateTableViewportWidth();
+            view.Header?.SyncAllColumnWidths();
+            view.InvalidateMeasure();
+            view.InvalidateArrange();
+            view.UpdateLayout();
+        }));
+    }
+
     private void TrackOptionsButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_suppressNextClickFromMenuDismiss)
+        {
+            _suppressNextClickFromMenuDismiss = false;
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
+        if (IsDismissClickOnSameButton(sender as ButtonBase))
+        {
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
         if (sender is FrameworkElement { DataContext: MusicTrack track })
         {
             e.Handled = true;
-            ViewModel?.OpenTrackBottomSheetCommand.Execute(track);
+            if (sender is ButtonBase b) _lastMenuTriggerButton = b;
+            ShowTrackContextMenu(track, (FrameworkElement)sender, nowPlaying: false);
         }
     }
 
     private void ArtistRow_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_hiddenForwardHeroSource != null || _isBackTransitioning) return;
+        // Recover from any interrupted previous flight: a stale source lock
+        // or stuck back-transition flag must never make cards unclickable
+        // (second-click failure after returning to ArtistDetail/Artists).
+        if (_hiddenForwardHeroSource != null) RestoreHiddenForwardHeroSource();
+        if (_isBackTransitioning && ArtistTransitionOverlay.Visibility != Visibility.Visible)
+            _isBackTransitioning = false;
+        if (_isBackTransitioning) return;
         if (sender is not Border { DataContext: MusicTrack dataContext } border) return;
         _navGen = NavGate.NewNavigation();
 
@@ -3003,7 +5483,8 @@ InitializeComponent();
             circle = sp.Children[0] as FrameworkElement;
         circle ??= border;
 
-        _artistTransitionSourcePos = circle.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
+        ResetLibraryCardHoverScale(border);
+        _artistTransitionSourcePos = RectInHeroOverlay(circle).TopLeft;
         _artistTransitionSourceSize = new Size(circle.ActualWidth, circle.ActualHeight);
         _artistTransitionArtistName = dataContext.Artist;
         _isAlbumTransition = false;
@@ -3037,13 +5518,10 @@ InitializeComponent();
             imageSource = cachedHi;
         }
 
-        imageSource ??= _defaultArtistImage ?? CreateDefaultArtistImage();
-
-        if (imageSource == null)
-        {
-            ViewModel?.NavigateToArtist(dataContext.Artist);
-            return;
-        }
+        // No pre-rendered fallback bitmap for artist flights: when the artist
+        // has no real artwork, imageSource stays null and the morph flight
+        // renders the identical XAML placeholder as the grid card and detail
+        // header (no shrink/snap between representations).
 
         // Background prefetch for 400px image if not cached yet, then upgrade the
         // flying image in place so the overlay lands sharp instead of upscaled.
@@ -3063,38 +5541,21 @@ InitializeComponent();
                     if (!_isAlbumTransition &&
                         ArtistTransitionOverlay.Visibility == Visibility.Visible &&
                         string.Equals(_artistTransitionArtistName, artName, StringComparison.OrdinalIgnoreCase) &&
-                        ReferenceEquals(ArtistTransitionImage.Source, flightImage))
+                        ReferenceEquals(HeroMediaImage.Source, flightImage))
                     {
-                        ArtistTransitionImage.Source = hiRes;
+                        HeroMediaImage.Source = hiRes;
                     }
                 }));
             });
         }
 
+        FadeOutDepartingCollectionForDetail(TabContent_Artists);
         ResetArtistTransition();
         HideForwardHeroSource(circle);
 
-        // Immediately cover the source card so there is ZERO black void gap!
-        double targetSize = 300;
-        double scale = Math.Clamp(_artistTransitionSourceSize.Width / targetSize, 0.1, 1.5);
-        ArtistTransitionImage.Source = imageSource;
-        ArtistTransitionGrid.Width = targetSize;
-        ArtistTransitionGrid.Height = targetSize;
-        ArtistTransitionScale.CenterX = targetSize / 2;
-        ArtistTransitionScale.CenterY = targetSize / 2;
-        ArtistTransitionClip.Center = new Point(targetSize / 2, targetSize / 2);
-        ArtistTransitionClip.RadiusX = targetSize / 2;
-        ArtistTransitionClip.RadiusY = targetSize / 2;
-        ArtistTransitionGrid.Clip = ArtistTransitionClip;
-
-        Canvas.SetLeft(ArtistTransitionGrid, _artistTransitionSourcePos.X + _artistTransitionSourceSize.Width / 2 - targetSize / 2);
-        Canvas.SetTop(ArtistTransitionGrid, _artistTransitionSourcePos.Y + _artistTransitionSourceSize.Height / 2 - targetSize / 2);
-        ArtistTransitionScale.ScaleX = scale;
-        ArtistTransitionScale.ScaleY = scale;
-        ArtistTransitionTranslate.X = 0;
-        ArtistTransitionTranslate.Y = 0;
-        ArtistTransitionOverlay.Opacity = 1.0;
-        ArtistTransitionOverlay.Visibility = Visibility.Visible;
+        var sourceRect = RectInHeroOverlay(circle);
+        _artistTransitionSourcePos = sourceRect.TopLeft;
+        _artistTransitionSourceSize = sourceRect.Size;
 
         ArtistDetailCircle.Opacity = 0;
         ArtistDetailView.Opacity = 0;
@@ -3102,35 +5563,51 @@ InitializeComponent();
 
         ViewModel?.NavigateToArtist(dataContext.Artist);
 
-        // Start the morph SYNCHRONOUSLY inside the click handler. DispatcherPriority.Loaded
-        // sits BELOW Render priority, so a deferred start lets one frame render with the old
-        // list already Collapsed and the detail page still at Opacity=0 â€” the black void seen
-        // in recordings. UpdateLayout() measures the new page now, so the very first rendered
-        // frame already contains the morphing overlay.
         try
         {
             ArtistDetailView.UpdateLayout();
+            // Measure the outer 256x256 circular container, never the inner
+            // Image (ActualWidth collapses to 0 when Source is null).
             var target = ArtistDetailCircle ?? FindArtistDetailCircle();
+            Rect destRect;
             if (target != null && target.ActualWidth > 0)
             {
-                _artistTransitionTargetPos = target.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
-                _artistTransitionTargetSize = new Size(target.ActualWidth, target.ActualHeight);
+                destRect = RectInHeroOverlay(target);
+            }
+            else if (target != null)
+            {
+                var destTopLeft = target.TranslatePoint(new Point(0, 0), ArtistTransitionOverlay);
+                destRect = new Rect(destTopLeft, new Size(256, 256));
             }
             else
             {
-                _artistTransitionTargetPos = new Point(10, 48);
-                _artistTransitionTargetSize = new Size(300, 300);
+                destRect = new Rect(10, 48, 256, 256);
             }
+            _artistTransitionTargetPos = destRect.TopLeft;
+            _artistTransitionTargetSize = destRect.Size;
 
             PrepareDetailMixReveal();
-            LogHelper.LogInfo($"HeroTransition fwd: src=({_artistTransitionSourcePos.X:F1},{_artistTransitionSourcePos.Y:F1}) target=({_artistTransitionTargetPos.X:F1},{_artistTransitionTargetPos.Y:F1})");
-            StartForwardTransition(imageSource);
+            LogHelper.LogInfo($"HeroTransition fwd: src=({sourceRect.X:F1},{sourceRect.Y:F1}) target=({destRect.X:F1},{destRect.Y:F1})");
+            _heroTransitionPending = false;
+            _artistDetailEnteredViaHero = true;
+            PlayDetailContentEntrance(ArtistDetailView);
+            PlayTrackRowListEntrance(ArtistDetailList);
+            RunMediaHeroFlight(imageSource, isCircular: true, sourceRect, destRect, 0, 0, 320, () =>
+            {
+                ResetHeroMediaFlight();
+                ArtistDetailCircle.Visibility = Visibility.Visible;
+                ArtistDetailCircle.Opacity = 1;
+                RestoreHiddenForwardHeroSource();
+                ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
+                ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
+                ArtistTransitionOverlay.Opacity = 1;
+            });
         }
         catch (Exception ex)
         {
-            // Never leave the detail page hidden if the morph fails to start.
             LogHelper.LogError("HeroTransition fwd failed", ex);
             _heroTransitionPending = false;
+            ResetHeroMediaFlight();
             RestoreHiddenForwardHeroSource();
             ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
             ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
@@ -3143,42 +5620,341 @@ InitializeComponent();
     // mix-revealed (fade + slide) once the shared element lands on the circle.
     private void PrepareDetailMixReveal()
     {
-        // Opacity stays whatever ArtistRow_Click set (0) so the detail page
-        // fades in together with the morphing circle via StartForwardTransition.
-        ArtistDetailView.RenderTransform = null;
-
-        // The real circle must stay hidden while the overlay morphs; it becomes
-        // the shared element. We reveal it only after the overlay fades out.
-        ArtistDetailCircle.Opacity = 0;
-
-        ArtistDetailBackRow.Opacity = 0;
-        ArtistDetailBackRow.RenderTransform = new TranslateTransform { Y = -12 };
-
-        ArtistDetailInfo.Opacity = 0;
-        ArtistDetailInfo.RenderTransform = new TranslateTransform { Y = 22 };
+        // Hero artwork remains independent; PlayDetailContentEntrance owns
+        // metadata, and PlayTrackRowListEntrance owns the track list.
+        ArtistDetailView.RenderTransform = Transform.Identity;
+        ArtistDetailView.Opacity = 1;
+        ArtistDetailCircle.Opacity = 0; // real artwork revealed only after overlay lands
     }
 
-    private void RevealDetailMix(TimeSpan? delay = null)
+    // ── WinUI-compatible detail choreography ────────────────────────
+    private static readonly TimeSpan DetailContentEntranceDuration = TimeSpan.FromMilliseconds(260);
+    private static readonly TimeSpan DetailContentExitDuration = TimeSpan.FromMilliseconds(120);
+    private static readonly TimeSpan TrackRowListEntranceDuration = TimeSpan.FromMilliseconds(240);
+    private static readonly TimeSpan FadeOutDepartingCollectionDuration = TimeSpan.FromMilliseconds(90);
+
+    private const double HeroCurveP1X = 0.16;
+    private const double HeroCurveP1Y = 1.0;
+    private const double HeroCurveP2X = 0.3;
+    private const double HeroCurveP2Y = 1.0;
+
+    private const double DetailCurveP1X = 0.16;
+    private const double DetailCurveP1Y = 1.0;
+    private const double DetailCurveP2X = 0.3;
+    private const double DetailCurveP2Y = 1.0;
+
+    private const double ExitCurveP1X = 0.4;
+    private const double ExitCurveP1Y = 0.0;
+    private const double ExitCurveP2X = 1.0;
+    private const double ExitCurveP2Y = 1.0;
+
+    private void FadeOutDepartingCollectionForDetail(FrameworkElement departingView)
     {
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var fadeIn = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease };
-        var slideBack = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease };
-        var slideInfo = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease };
+        // Frame 0: no source grid under Hero. Cancel any current opacity clock.
+        // NOTE: never set IsHitTestVisible=false here - the cached panel is
+        // reused on return (e.g. ArtistDetail ALBUMS tab) and would stay
+        // permanently unclickable. Navigation collapses it immediately, so
+        // hit testing needs no extra guard during the 90ms fade.
+        departingView.BeginAnimation(OpacityProperty, null);
+        departingView.Opacity = 1;
+        var opacity = MotionTokens.SplineAnimation(
+            1.0, 0.0, FadeOutDepartingCollectionDuration,
+            DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        departingView.BeginAnimation(OpacityProperty, opacity, HandoffBehavior.SnapshotAndReplace);
+    }
 
-        if (delay.HasValue)
+    // Non-hero (FullPlayer/menu) detail entrance: subtle +28px drill-in with
+    // fade over 280ms on the project spline, synchronized with the FullPlayer
+    // slide-down. Card-hero entries never take this path. Completion (or a
+    // superseding navigation via generation mismatch) guarantees neutral
+    // Opacity=1 / Identity / hit-test state. The hero artwork image fades in
+    // over 180ms only when not already cached.
+    private void PlayNonHeroDetailEntrance(FrameworkElement? detailView, bool isArtist)
+    {
+        if (detailView == null) return;
+        long gen = ++_fullPlayerEntranceGen;
+        var duration = TimeSpan.FromMilliseconds(280);
+        var translate = new TranslateTransform(0, 28);
+        detailView.RenderTransform = translate;
+        detailView.Opacity = 0;
+        detailView.IsHitTestVisible = true;
+
+        var slide = MotionTokens.SplineAnimation(28, 0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        var fade = MotionTokens.SplineAnimation(0.0, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        fade.Completed += (_, _) =>
         {
-            fadeIn.BeginTime = delay;
-            slideBack.BeginTime = delay;
-            slideInfo.BeginTime = delay;
+            if (gen != _fullPlayerEntranceGen) return;
+            translate.BeginAnimation(TranslateTransform.YProperty, null);
+            translate.Y = 0;
+            detailView.BeginAnimation(UIElement.OpacityProperty, null);
+            detailView.Opacity = 1;
+            detailView.RenderTransform = Transform.Identity;
+            detailView.IsHitTestVisible = true;
+        };
+        translate.BeginAnimation(TranslateTransform.YProperty, slide, HandoffBehavior.SnapshotAndReplace);
+        detailView.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+
+        // Image fade-in (skipped when already cached: show immediately).
+        var coordinator = MusicPlayer.ImageLoading.ImageLoadingCoordinator.Instance;
+        FrameworkElement? artElement = null;
+        bool cached = false;
+        if (isArtist)
+        {
+            artElement = FindVisualChild<Image>(ArtistDetailCircle);
+            string artistName = ViewModel?.CurrentArtistName ?? string.Empty;
+            cached = coordinator?.TryGetArtistImage(artistName, true) != null
+                || Converters.ArtistImageConverter.HighResCache.ContainsKey(artistName);
         }
+        else
+        {
+            artElement = AlbumDetailArtBorder;
+            cached = coordinator?.TryGetAlbumArt(ViewModel?.CurrentAlbumArtTrack, MusicPlayer.ImageLoading.ImageQuality.Small) != null;
+        }
+        if (artElement != null && !cached)
+        {
+            var imageFade = MotionTokens.SplineAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            artElement.Opacity = 0;
+            imageFade.Completed += (_, _) =>
+            {
+                if (gen != _fullPlayerEntranceGen) return;
+                artElement.BeginAnimation(UIElement.OpacityProperty, null);
+                artElement.Opacity = 1;
+            };
+            artElement.BeginAnimation(UIElement.OpacityProperty, imageFade, HandoffBehavior.SnapshotAndReplace);
+        }
+    }
 
-        ArtistDetailBackRow.BeginAnimation(OpacityProperty, fadeIn);
-        if (ArtistDetailBackRow.RenderTransform is TranslateTransform t1)
-            t1.BeginAnimation(TranslateTransform.YProperty, slideBack);
+    private void PlayDetailContentEntrance(FrameworkElement detailView)
+    {
+        var metadata = FindNamedDescendant(detailView, "DetailHeroMetadataPanel")
+            ?? FindNamedDescendant(detailView, "ArtistDetailInfo")
+            ?? FindNamedDescendant(detailView, "AlbumDetailInfo")
+            ?? detailView;
 
-        ArtistDetailInfo.BeginAnimation(OpacityProperty, fadeIn);
-        if (ArtistDetailInfo.RenderTransform is TranslateTransform t2)
-            t2.BeginAnimation(TranslateTransform.YProperty, slideInfo);
+        ResetElementScaleFade(metadata);
+        // Visibility is binding-driven (CurrentView); never set/clear it here.
+        // Re-entry must not inherit hidden track-list transform/opacity.
+        detailView.Opacity = 1;
+        detailView.RenderTransform = Transform.Identity;
+        RestoreDetailTrackLists();
+        metadata.RenderTransformOrigin = new Point(0.5, 0.5);
+        var translateTransform = new TranslateTransform(22, 0);
+        metadata.RenderTransform = translateTransform;
+        metadata.Opacity = 0;
+
+        var slide = MotionTokens.SplineAnimation(22, 0, DetailContentEntranceDuration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        slide.BeginTime = TimeSpan.FromMilliseconds(40);
+        var opacity = MotionTokens.SplineAnimation(0.0, 1.0, DetailContentEntranceDuration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        opacity.BeginTime = TimeSpan.FromMilliseconds(40);
+        Timeline.SetDesiredFrameRate(slide, 120);
+        Timeline.SetDesiredFrameRate(opacity, 120);
+        long navGen = _navGen;
+        opacity.Completed += (_, _) =>
+        {
+            if (navGen != _navGen) return;
+            ResetElementScaleFade(metadata);
+        };
+
+        translateTransform.BeginAnimation(TranslateTransform.XProperty, slide, HandoffBehavior.SnapshotAndReplace);
+        metadata.BeginAnimation(OpacityProperty, opacity, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void PlayTrackRowListEntrance(FrameworkElement list)
+    {
+        ResetElementScaleFade(list);
+        list.RenderTransformOrigin = new Point(0.5, 0.5);
+        if (list.ActualHeight > 0)
+        {
+            // WinUI: CenterPoint.X=w/2, CenterPoint.Y=min(h/4,140).
+            double originY = Math.Min(list.ActualHeight * 0.25, 140.0) / list.ActualHeight;
+            list.RenderTransformOrigin = new Point(0.5, originY);
+        }
+        var scaleTransform = new ScaleTransform(0.985, 0.985);
+        list.RenderTransform = scaleTransform;
+        list.Opacity = 1; // virtualized tracks must never be left at Opacity=0
+
+        // Safe regression mode: subtle scale entrance, guaranteed Opacity=1.
+        var scaleX = MotionTokens.SplineAnimation(0.985, 1.0, TrackRowListEntranceDuration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        var scaleY = MotionTokens.SplineAnimation(0.985, 1.0, TrackRowListEntranceDuration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        scaleX.Completed += (_, _) =>
+        {
+            // Reset only if a newer entrance hasn't replaced this transform.
+            if (ReferenceEquals(list.RenderTransform, scaleTransform))
+                ResetElementScaleFade(list);
+            list.Opacity = 1;
+        };
+
+        scaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, scaleX, HandoffBehavior.SnapshotAndReplace);
+        scaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, scaleY, HandoffBehavior.SnapshotAndReplace);
+
+        // Second-entry rows can stay unrealized with a stale viewport/offset
+        // after Collapsed->Visible. Force realization once layout has run.
+        QueueDetailTrackListRealization(list);
+    }
+
+    // Forces virtualized detail rows to realize on (re-)entry: reset offset to
+    // 0 and invalidate measure/arrange on the list + panel once visible, so
+    // VirtualizingBalancedPanel recomputes its viewport instead of keeping a
+    // stale cached/zero viewport from the collapsed state. Does not touch
+    // SmoothScrollHelper or VirtualizingBalancedPanel internals.
+    private void QueueDetailTrackListRealization(FrameworkElement? list)
+    {
+        if (list == null) return;
+        long gen = _navGen;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (gen != _navGen) return;
+            if (!list.IsVisible || list.ActualHeight <= 0) return;
+
+            var scrollViewer = FindVisualChild<ScrollViewer>(list);
+            try { scrollViewer?.ScrollToVerticalOffset(0); } catch { }
+            scrollViewer?.InvalidateMeasure();
+            scrollViewer?.InvalidateArrange();
+
+            if (FindVisualChild<ListBox>(list) is FrameworkElement innerList)
+            {
+                innerList.InvalidateMeasure();
+                innerList.InvalidateArrange();
+            }
+            if (FindVisualChild<VirtualizingBalancedPanel>(list) is FrameworkElement panel)
+            {
+                panel.InvalidateMeasure();
+                panel.InvalidateArrange();
+            }
+            list.InvalidateMeasure();
+            list.InvalidateArrange();
+        }));
+    }
+
+    private async System.Threading.Tasks.Task PlayDetailContentExitAsync(FrameworkElement detailView)
+    {
+        var metadata = FindNamedDescendant(detailView, "DetailHeroMetadataPanel")
+            ?? FindNamedDescendant(detailView, "ArtistDetailInfo")
+            ?? FindNamedDescendant(detailView, "AlbumDetailInfo")
+            ?? detailView;
+
+        ResetElementScaleFade(metadata);
+        metadata.RenderTransformOrigin = new Point(0.5, 0.5);
+        var scaleTransform = new ScaleTransform(1, 1);
+        metadata.RenderTransform = scaleTransform;
+        metadata.Opacity = 1;
+
+        var scaleX = MotionTokens.SplineAnimation(1.0, 0.975, DetailContentExitDuration, ExitCurveP1X, ExitCurveP1Y, ExitCurveP2X, ExitCurveP2Y);
+        var scaleY = MotionTokens.SplineAnimation(1.0, 0.975, DetailContentExitDuration, ExitCurveP1X, ExitCurveP1Y, ExitCurveP2X, ExitCurveP2Y);
+        var opacity = MotionTokens.SplineAnimation(1.0, 0.0, DetailContentExitDuration, ExitCurveP1X, ExitCurveP1Y, ExitCurveP2X, ExitCurveP2Y);
+        var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        opacity.Completed += (_, _) =>
+        {
+            // Hold exit frame (Opacity=0, Scale=.975). Caller resets to
+            // Opacity=1 / Identity only after GoBack collapsed this view.
+            StopElementScaleFadeAt(metadata, 0.975, 0.0);
+            completion.TrySetResult(true);
+        };
+
+        scaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, scaleX, HandoffBehavior.SnapshotAndReplace);
+        scaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, scaleY, HandoffBehavior.SnapshotAndReplace);
+        metadata.BeginAnimation(OpacityProperty, opacity, HandoffBehavior.SnapshotAndReplace);
+
+        try
+        {
+            var finished = await System.Threading.Tasks.Task.WhenAny(completion.Task, System.Threading.Tasks.Task.Delay(250));
+            if (finished != completion.Task)
+                StopElementScaleFadeAt(metadata, 0.975, 0.0);
+        }
+        catch
+        {
+            StopElementScaleFadeAt(metadata, 0.975, 0.0);
+        }
+    }
+
+    private static void RestoreDetailTrackList(FrameworkElement? list)
+    {
+        if (list == null) return;
+        ResetElementScaleFade(list);
+
+        if (FindVisualChild<ScrollViewer>(list) is FrameworkElement scrollViewer)
+            ResetElementScaleFade(scrollViewer);
+        if (FindVisualChild<ListBox>(list) is FrameworkElement innerList)
+            ResetElementScaleFade(innerList);
+        if (FindVisualChild<ItemsPresenter>(list) is FrameworkElement presenter)
+            ResetElementScaleFade(presenter);
+    }
+
+    private void RestoreDetailTrackLists()
+    {
+        // Visibility is binding-driven (CurrentView / ArtistDetailActiveTab);
+        // never set or clear it here. Only neutral Opacity/Transform state.
+        RestoreDetailTrackList(ArtistDetailList);
+        RestoreDetailTrackList(AlbumDetailListBox);
+        if (FindNamedDescendant(ArtistDetailView, "ArtistDetailTracksPanel") is FrameworkElement tracksPanel)
+            ResetElementScaleFade(tracksPanel);
+        if (FindNamedDescendant(ArtistDetailView, "ArtistDetailAlbumsPanel") is FrameworkElement albumsPanel)
+            ResetElementScaleFade(albumsPanel);
+
+        if (ArtistDetailContentHost != null)
+        {
+            ArtistDetailContentHost.BeginAnimation(OpacityProperty, null);
+            ArtistDetailContentHost.Opacity = 1;
+            if (ArtistDetailContentHost.RenderTransform is TranslateTransform translate)
+            {
+                translate.BeginAnimation(TranslateTransform.XProperty, null);
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.X = 0;
+                translate.Y = 0;
+            }
+            else if (ArtistDetailContentHost.RenderTransform is TransformGroup group)
+            {
+                foreach (var childTranslate in group.Children.OfType<TranslateTransform>())
+                {
+                    childTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+                    childTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                    childTranslate.X = 0;
+                    childTranslate.Y = 0;
+                }
+            }
+            ArtistDetailContentHost.RenderTransform = Transform.Identity;
+        }
+    }
+
+    private static void StopElementScaleFadeAt(FrameworkElement element, double scaleValue, double opacity)
+    {
+        // Stop animation clocks WITHOUT revealing base/identity while still visible.
+        // Caller resets to Opacity=1 / Transform.Identity only after parent hidden.
+        element.BeginAnimation(UIElement.OpacityProperty, null);
+        if (element.RenderTransform is ScaleTransform scale)
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = scaleValue;
+            scale.ScaleY = scaleValue;
+        }
+        element.Opacity = opacity;
+    }
+
+    private static void ResetElementScaleFade(FrameworkElement element)
+    {
+        element.BeginAnimation(UIElement.OpacityProperty, null);
+        if (element.RenderTransform is ScaleTransform scale)
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = 1;
+            scale.ScaleY = 1;
+        }
+        element.RenderTransform = Transform.Identity;
+        element.Opacity = 1;
+    }
+
+    private static FrameworkElement? FindNamedDescendant(DependencyObject root, string name)
+    {
+        if (root is FrameworkElement rootElement && rootElement.Name == name) return rootElement;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindNamedDescendant(VisualTreeHelper.GetChild(root, i), name);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     private System.Windows.Controls.Grid? FindArtistDetailCircle()
@@ -3188,7 +5964,7 @@ InitializeComponent();
         if (contentPanel == null) return null;
         foreach (var child in contentPanel.Children)
         {
-            if (child is System.Windows.Controls.Grid g && Math.Abs(g.Width - 300) < 0.5)
+            if (child is System.Windows.Controls.Grid g && Math.Abs(g.Width - 256) < 0.5)
                 return g;
         }
         return null;
@@ -3196,17 +5972,18 @@ InitializeComponent();
 
     private FrameworkElement? FindAlbumDetailArt()
     {
+        if (AlbumDetailArtBorder != null) return AlbumDetailArtBorder;
         if (VisualTreeHelper.GetChildrenCount(AlbumDetailView) < 2) return null;
         var contentPanel = VisualTreeHelper.GetChild(AlbumDetailView, 1) as Panel;
         if (contentPanel == null) return null;
         foreach (var child in contentPanel.Children)
         {
-            if (child is FrameworkElement fe && Math.Abs(fe.Width - 280) < 1)
+            if (child is FrameworkElement fe && Math.Abs(fe.Width - 256) < 1)
                 return fe;
             if (child is Panel p)
             {
                 foreach (var gc in p.Children)
-                    if (gc is FrameworkElement gfe && Math.Abs(gfe.Width - 280) < 1)
+                    if (gc is FrameworkElement gfe && Math.Abs(gfe.Width - 256) < 1)
                         return gfe;
             }
         }
@@ -3301,6 +6078,14 @@ InitializeComponent();
         _hiddenForwardHeroSource = source;
         source.BeginAnimation(OpacityProperty, null);
         source.Opacity = 0;
+        _hiddenForwardHeroText = (source.Parent as Panel)?.Children.OfType<TextBlock>().FirstOrDefault();
+        if (_hiddenForwardHeroText != null)
+        {
+            _hiddenForwardHeroText.BeginAnimation(UIElement.OpacityProperty, null);
+            var textFade = MotionTokens.SplineAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(120), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            Timeline.SetDesiredFrameRate(textFade, 120);
+            _hiddenForwardHeroText.BeginAnimation(UIElement.OpacityProperty, textFade, HandoffBehavior.SnapshotAndReplace);
+        }
     }
 
     private void RestoreHiddenForwardHeroSource()
@@ -3308,8 +6093,19 @@ InitializeComponent();
         if (_hiddenForwardHeroSource is { } source)
         {
             source.BeginAnimation(OpacityProperty, null);
-            source.Opacity = 1;
+            // Clear the local hide value instead of forcing Opacity=1: the
+            // album artwork Border carries the reverse-conceal MultiBinding,
+            // and a leftover local value permanently overrides that binding,
+            // so the card would paint at Opacity=1 under the next reverse
+            // flight's flying tile (duplicate visible artwork).
+            source.ClearValue(UIElement.OpacityProperty);
             _hiddenForwardHeroSource = null;
+        }
+        if (_hiddenForwardHeroText is { } text)
+        {
+            text.BeginAnimation(UIElement.OpacityProperty, null);
+            text.Opacity = 1;
+            _hiddenForwardHeroText = null;
         }
     }
 
@@ -3317,20 +6113,16 @@ InitializeComponent();
     {
         // A previous reverse flight may have left its card hidden (e.g. interrupted).
         RestoreHiddenReverseCard();
+        RestoreDetailTrackLists();
         RestoreHiddenForwardHeroSource();
         ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
-        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.XProperty, null);
-        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        ResetHeroFlightTransforms();
         ArtistDetailCircle.BeginAnimation(OpacityProperty, null);
         ArtistDetailCircle.Opacity = 1;
         ArtistDetailBackRow.BeginAnimation(OpacityProperty, null);
-        ArtistDetailInfo.BeginAnimation(OpacityProperty, null);
         if (ArtistDetailBackRow.RenderTransform is TranslateTransform rm)
             rm.BeginAnimation(TranslateTransform.YProperty, null);
-        if (ArtistDetailInfo.RenderTransform is TranslateTransform tm)
-            tm.BeginAnimation(TranslateTransform.YProperty, null);
+        ResetElementScaleFade(ArtistDetailInfo);
         // Staged reverse reveal (album -> artist) leaves a base offset/opacity on the
         // content host â€” restore it here like EnsureDetailPageOpacity.ResetChild does.
         ArtistDetailContentHost.BeginAnimation(OpacityProperty, null);
@@ -3353,12 +6145,7 @@ InitializeComponent();
                 rmb.BeginAnimation(TranslateTransform.YProperty, null);
         }
         if (AlbumDetailInfo != null)
-        {
-            AlbumDetailInfo.BeginAnimation(OpacityProperty, null);
-            AlbumDetailInfo.Opacity = 1;
-            if (AlbumDetailInfo.RenderTransform is TranslateTransform rmi)
-                rmi.BeginAnimation(TranslateTransform.YProperty, null);
-        }
+            ResetElementScaleFade(AlbumDetailInfo);
         // During album transitions, don't restore AlbumDetailView or art â€”
         // the caller hides them explicitly to prevent double-image.
         if (!_isAlbumTransition)
@@ -3374,10 +6161,11 @@ InitializeComponent();
             }
         }
 
-        // Restore ellipse clip and ScaleTransform center for artist transitions
+        // Restore ellipse clip; scale center stays at origin (0,0) so scaling
+        // aligns pixel-for-pixel with Canvas.Left/Top top-left coordinates.
         ArtistTransitionGrid.Clip = ArtistTransitionClip;
-        ArtistTransitionScale.CenterX = 150;
-        ArtistTransitionScale.CenterY = 150;
+        ArtistTransitionScale.CenterX = 0;
+        ArtistTransitionScale.CenterY = 0;
 
         // Restore every ContentGrid child to full opacity (the reverse transition
         // fades all of them in, whoever GoBack reveals).
@@ -3400,146 +6188,378 @@ InitializeComponent();
             ArtistsViewGrid.RenderTransform = null;
     }
 
-    private void StartForwardTransition(ImageSource imageSource)
+    // Unified Album/Artist hero flight (mirrors WinUI 3): every rect is
+    // measured in hero-overlay space via TransformToVisual, the flying
+    // border sits at Canvas (0,0) with origin (0,0), and a single
+    // TransformGroup (Scale+Translate) carries it source->dest. Spline
+    // .16,1,.3,1 at 120fps clocks; artists clip to a true circle at every
+    // scale, albums interpolate the rounded-rect clip radius clock-driven.
+    private Rect RectInHeroOverlay(FrameworkElement element)
     {
-        var duration = MotionTokens.HeroMorph;
-        var ease = MotionTokens.EaseOut;
+        return element.TransformToVisual(ArtistTransitionOverlay)
+            .TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
+    }
 
-        // Nav already happened; the pending flag is only needed so the CurrentView
-        // handler doesn't cancel the detail page's hidden state during the morph.
-        _heroTransitionPending = false;
-        _artistDetailEnteredViaHero = !_isAlbumTransition;
+    private static double EvalCubicBezier(double progress, double x1, double y1, double x2, double y2)
+    {
+        if (progress <= 0) return 0;
+        if (progress >= 1) return 1;
+        double lo = 0, hi = 1, t = progress;
+        for (int i = 0; i < 40; i++)
+        {
+            t = (lo + hi) / 2;
+            double u = 1 - t;
+            double x = 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t;
+            if (x < progress) lo = t; else hi = t;
+        }
+        double uu = 1 - t;
+        return 3 * uu * uu * t * y1 + 3 * uu * t * t * y2 + t * t * t;
+    }
 
-        double targetSize = _artistTransitionTargetSize.Width;
-        double scale = Math.Clamp(_artistTransitionSourceSize.Width / targetSize, 0.1, 1.5);
-        var sourceCenter = new Point(
-            _artistTransitionSourcePos.X + _artistTransitionSourceSize.Width / 2,
-            _artistTransitionSourcePos.Y + _artistTransitionSourceSize.Height / 2);
-        var targetCenter = new Point(
-            _artistTransitionTargetPos.X + targetSize / 2,
-            _artistTransitionTargetPos.Y + targetSize / 2);
+    // The hero overlay spans the whole window (shared with the playlist
+    // morph), so clip it dynamically to the center content viewport:
+    // below the top header, above the MiniPlayer, right of the sidebar.
+    // ContentGrid is exactly that cell (row 1, or rows 0-1 on Home where
+    // the header glass is collapsed).
+    private void UpdateHeroOverlayClip()
+    {
+        try
+        {
+            if (ContentGrid == null || !ContentGrid.IsVisible || ContentGrid.ActualWidth <= 0 || ContentGrid.ActualHeight <= 0) return;
+            var rect = RectInHeroOverlay(ContentGrid);
+            if (rect.Width <= 0 || rect.Height <= 0) return;
+            ArtistTransitionOverlay.Clip = new RectangleGeometry(rect);
+        }
+        catch { }
+    }
 
-        ArtistTransitionImage.Source = imageSource;
+    private static T? FindAncestor<T>(DependencyObject? element) where T : DependencyObject
+    {
+        var current = element;
+        while (current != null)
+        {
+            if (current is T match) return match;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return null;
+    }
+
+    private Rect GetHeroScrollViewportRect(FrameworkElement trackElement, Func<FrameworkElement, Rect> measure)
+    {
+        var scroller = FindAncestor<ScrollViewer>(trackElement);
+        if (scroller != null && scroller.ActualWidth > 0 && scroller.ActualHeight > 0)
+        {
+            try { return measure(scroller); } catch { }
+        }
+        return new Rect(-10000, -10000, 20000, 20000);
+    }
+
+    private static double HeroViewportOverlapFraction(Rect rect, Rect viewport)
+    {
+        double overlapW = Math.Max(0, Math.Min(rect.Right, viewport.Right) - Math.Max(rect.X, viewport.X));
+        double overlapH = Math.Max(0, Math.Min(rect.Bottom, viewport.Bottom) - Math.Max(rect.Y, viewport.Y));
+        double area = rect.Width * rect.Height;
+        return area > 0 ? Math.Clamp((overlapW * overlapH) / area, 0.0, 1.0) : 0.0;
+    }
+
+    private static double SmoothStep(double edge0, double edge1, double x)
+    {
+        double t = Math.Clamp((x - edge0) / Math.Max(0.0001, edge1 - edge0), 0.0, 1.0);
+        return t * t * (3 - 2 * t);
+    }
+
+    // Post-landing contrast recovery: the revealed target artwork fades from
+    // its landed dimmed opacity back to full over 140ms, then rests clean.
+    private static void RecoverLandedArtworkDim(FrameworkElement? element, double dimAmount)
+    {
+        if (element == null || dimAmount <= 0.02) return;
+        try
+        {
+            var anim = MotionTokens.SplineAnimation(Math.Clamp(1.0 - dimAmount, 0.05, 1.0), 1.0, TimeSpan.FromMilliseconds(140), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            Timeline.SetDesiredFrameRate(anim, 120);
+            anim.Completed += (_, _) =>
+            {
+                // ClearValue (not a local Opacity=1): the album artwork Border
+                // is governed by the reverse-conceal MultiBinding, and a local
+                // value would permanently override it — the card would then
+                // paint at Opacity=1 under the next reverse flight's tile.
+                // With the conceal key already cleared, the binding yields 1.
+                try { element.BeginAnimation(UIElement.OpacityProperty, null); element.ClearValue(UIElement.OpacityProperty); } catch { }
+            };
+            element.BeginAnimation(UIElement.OpacityProperty, anim, HandoffBehavior.SnapshotAndReplace);
+        }
+        catch { try { element.ClearValue(UIElement.OpacityProperty); } catch { } }
+    }
+
+    private void RunMediaHeroFlight(ImageSource? artwork, bool isCircular, Rect fromRect, Rect toRect, double fromRadius, double toRadius, double durationMs, Action onCompleted, FrameworkElement? trackElement = null)
+    {
+        UpdateHeroOverlayClip();
+        long gen = _navGen;
+        ArtistTransitionGrid.Visibility = Visibility.Collapsed;
+        double naturalW = Math.Max(fromRect.Width, toRect.Width);
+        double naturalH = Math.Max(fromRect.Height, toRect.Height);
+        if (naturalW <= 0) naturalW = 1;
+        if (naturalH <= 0) naturalH = 1;
+        double fromScaleX = Math.Clamp(fromRect.Width / naturalW, 0.05, 2.0);
+        double fromScaleY = Math.Clamp(fromRect.Height / naturalH, 0.05, 2.0);
+        double toScaleX = Math.Clamp(toRect.Width / naturalW, 0.05, 2.0);
+        double toScaleY = Math.Clamp(toRect.Height / naturalH, 0.05, 2.0);
+
+        HeroArtistPlaceholder.Visibility = isCircular && artwork == null ? Visibility.Visible : Visibility.Collapsed;
+        bool alreadyStaged = HeroMediaMorphBorder.Visibility == Visibility.Visible
+            && ReferenceEquals(HeroMediaImage.Source, artwork)
+            && Math.Abs(HeroMediaMorphBorder.Width - naturalW) < 0.5
+            && Math.Abs(HeroMediaMorphBorder.Height - naturalH) < 0.5;
+        if (!alreadyStaged)
+        {
+            HeroMediaMorphBorder.Width = naturalW;
+            HeroMediaMorphBorder.Height = naturalH;
+            HeroMediaImage.Source = artwork;
+        }
+        RenderOptions.SetBitmapScalingMode(HeroMediaImage, BitmapScalingMode.HighQuality);
+        HeroMediaMorphBorder.RenderTransformOrigin = new Point(0, 0);
+
+        System.Windows.Media.RectangleGeometry? albumClip = null;
+        if (isCircular)
+        {
+            HeroMediaMorphBorder.CornerRadius = new CornerRadius(naturalW / 2.0);
+            HeroMediaMorphBorder.Clip = new System.Windows.Media.EllipseGeometry(
+                new Point(naturalW / 2, naturalH / 2), naturalW / 2, naturalH / 2);
+        }
+        else
+        {
+            double radiusFrom = fromRadius / Math.Max(fromScaleX, 0.05);
+            albumClip = new System.Windows.Media.RectangleGeometry(new Rect(0, 0, naturalW, naturalH), radiusFrom, radiusFrom);
+            HeroMediaMorphBorder.Clip = albumClip;
+        }
+
         ArtistTransitionOverlay.Opacity = 1.0;
         ArtistTransitionOverlay.Visibility = Visibility.Visible;
+        HeroMediaMorphBorder.Visibility = Visibility.Visible;
+        HeroMediaMorphBorder.Opacity = 1.0;
+        HeroMediaMorphScrim.Opacity = 0;
+        Canvas.SetLeft(HeroMediaMorphBorder, 0);
+        Canvas.SetTop(HeroMediaMorphBorder, 0);
+        HeroMediaScale.CenterX = 0;
+        HeroMediaScale.CenterY = 0;
+        HeroMediaScale.ScaleX = fromScaleX;
+        HeroMediaScale.ScaleY = fromScaleY;
+        HeroMediaTranslate.X = fromRect.X;
+        HeroMediaTranslate.Y = fromRect.Y;
 
-        Canvas.SetLeft(ArtistTransitionGrid, _artistTransitionTargetPos.X);
-        Canvas.SetTop(ArtistTransitionGrid, _artistTransitionTargetPos.Y);
-        ArtistTransitionGrid.Width = targetSize;
-        ArtistTransitionGrid.Height = targetSize;
-
-        // Update ScaleTransform center to match actual grid size (150 for artist, 140 for album 280)
-        ArtistTransitionScale.CenterX = targetSize / 2;
-        ArtistTransitionScale.CenterY = targetSize / 2;
-
-        // Set clip based on transition type
-        if (_isAlbumTransition)
+        if (trackElement != null)
         {
-            ArtistTransitionGrid.Clip = new System.Windows.Media.RectangleGeometry(new Rect(0, 0, targetSize, targetSize));
-        }
-        else
-        {
-            ArtistTransitionClip.Center = new Point(targetSize / 2, targetSize / 2);
-            ArtistTransitionClip.RadiusX = targetSize / 2;
-            ArtistTransitionClip.RadiusY = targetSize / 2;
-            ArtistTransitionGrid.Clip = ArtistTransitionClip;
+            RunMediaHeroFlightTracking(trackElement, fromRect, toRect, naturalW, naturalH, fromRadius, toRadius, durationMs, albumClip, gen, onCompleted);
+            return;
         }
 
-        ArtistTransitionScale.ScaleX = scale;
-        ArtistTransitionScale.ScaleY = scale;
-        ArtistTransitionTranslate.X = sourceCenter.X - targetCenter.X;
-        ArtistTransitionTranslate.Y = sourceCenter.Y - targetCenter.Y;
+        var duration = TimeSpan.FromMilliseconds(durationMs);
+        var scaleXAnim = MotionTokens.SplineAnimation(fromScaleX, toScaleX, duration, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+        var scaleYAnim = MotionTokens.SplineAnimation(fromScaleY, toScaleY, duration, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+        var translateXAnim = MotionTokens.SplineAnimation(fromRect.X, toRect.X, duration, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+        var translateYAnim = MotionTokens.SplineAnimation(fromRect.Y, toRect.Y, duration, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+        Timeline.SetDesiredFrameRate(scaleXAnim, 120);
+        Timeline.SetDesiredFrameRate(scaleYAnim, 120);
+        Timeline.SetDesiredFrameRate(translateXAnim, 120);
+        Timeline.SetDesiredFrameRate(translateYAnim, 120);
 
-        // Animate overlay scale & translate
-        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, duration) { EasingFunction = ease });
-        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, duration) { EasingFunction = ease });
-        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0.0, duration) { EasingFunction = ease });
-        var morphAnim = new DoubleAnimation(0.0, duration) { EasingFunction = ease };
-
-        if (_isAlbumTransition)
+        if (albumClip != null)
         {
-            // Keep AlbumDetailView visible and fade it in simultaneously during the 260ms morph (NO black void)
-            AlbumDetailView.Opacity = 0.0;
-            AlbumDetailView.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, duration) { EasingFunction = ease });
+            double radiusFrom = fromRadius / Math.Max(fromScaleX, 0.05);
+            double radiusTo = toRadius / Math.Max(toScaleX, 0.05);
+            var radiusXAnim = MotionTokens.SplineAnimation(radiusFrom, radiusTo, duration, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+            var radiusYAnim = MotionTokens.SplineAnimation(radiusFrom, radiusTo, duration, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+            Timeline.SetDesiredFrameRate(radiusXAnim, 120);
+            Timeline.SetDesiredFrameRate(radiusYAnim, 120);
+            albumClip.BeginAnimation(System.Windows.Media.RectangleGeometry.RadiusXProperty, radiusXAnim, HandoffBehavior.SnapshotAndReplace);
+            albumClip.BeginAnimation(System.Windows.Media.RectangleGeometry.RadiusYProperty, radiusYAnim, HandoffBehavior.SnapshotAndReplace);
+        }
 
-            if (AlbumDetailBackRow != null)
+        translateYAnim.Completed += (_, _) =>
+        {
+            if (gen != _navGen)
             {
-                AlbumDetailBackRow.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, duration) { EasingFunction = ease });
-                if (AlbumDetailBackRow.RenderTransform is TranslateTransform tb)
-                    tb.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, duration) { EasingFunction = ease });
+                // Superseded flight: never leave hero locks stuck (dead clicks).
+                ResetHeroMediaFlight();
+                RestoreHiddenForwardHeroSource();
+                RestoreHiddenReverseCard();
+                _heroTransitionPending = false;
+                _isBackTransitioning = false;
+                Mouse.OverrideCursor = null;
+                Cursor = null;
+                _heroUnblockTimer?.Stop();
+                ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
+                return;
             }
-            if (AlbumDetailInfo != null)
-            {
-                AlbumDetailInfo.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, duration) { EasingFunction = ease });
-                if (AlbumDetailInfo.RenderTransform is TranslateTransform ti)
-                    ti.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, duration) { EasingFunction = ease });
-            }
+            onCompleted();
+            HeroMediaMorphBorder.Visibility = Visibility.Collapsed;
+        };
 
-            morphAnim.Completed += (_, _) =>
+        HeroMediaScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleXAnim, HandoffBehavior.SnapshotAndReplace);
+        HeroMediaScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleYAnim, HandoffBehavior.SnapshotAndReplace);
+        HeroMediaTranslate.BeginAnimation(TranslateTransform.XProperty, translateXAnim, HandoffBehavior.SnapshotAndReplace);
+        HeroMediaTranslate.BeginAnimation(TranslateTransform.YProperty, translateYAnim, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    // Reverse-only live tracking: re-measure the target artwork every frame
+    // so scrolling during the 300ms return moves the destination with the
+    // card instead of flying to the stale t=0 rect. If the target scrolls
+    // out of the viewport (or virtualizes away), the flying tile fades out
+    // over the remaining frames instead of landing off-list.
+    private void RunMediaHeroFlightTracking(FrameworkElement trackElement, Rect fromRect, Rect toRect, double naturalW, double naturalH, double fromRadius, double toRadius, double durationMs, System.Windows.Media.RectangleGeometry? albumClip, long gen, Action onCompleted)
+    {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        Rect liveToRect = toRect;
+        double lostAtT = -1;
+        double finalDim = 0;
+        double finalFraction = 1;
+        // Cached transforms, refreshed only when the target's layout version
+        // changes (sidebar toggle/scroll layout passes) — steady frames pay
+        // one Matrix multiply, never UpdateLayout or ancestor walks.
+        GeneralTransform? cachedTrackTransform = null;
+        GeneralTransform? cachedViewportTransform = null;
+        ScrollViewer? cachedScroller = null;
+        int layoutVersion = 0;
+        int cachedLayoutVersion = -1;
+        EventHandler layoutHandler = (_, _) => layoutVersion++;
+        trackElement.LayoutUpdated += layoutHandler;
+        EventHandler? handler = null;
+        handler = (_, _) =>
+        {
+            try
             {
-                void Reveal()
+                double t = Math.Clamp(stopwatch.Elapsed.TotalMilliseconds / Math.Max(1, durationMs), 0.0, 1.0);
+                double eased = EvalCubicBezier(t, HeroCurveP1X, HeroCurveP1Y, HeroCurveP2X, HeroCurveP2Y);
+                bool lost = false;
+                double viewportFraction = 1.0;
+                if (trackElement.IsLoaded && trackElement.ActualWidth > 0 && trackElement.IsVisible)
                 {
-                    ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
-                    ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
-                    ArtistTransitionOverlay.Opacity = 1;
-                    RestoreHiddenForwardHeroSource();
-                    AlbumDetailView.IsHitTestVisible = true;
-                    var artEl = FindAlbumDetailArt();
-                    if (artEl != null)
+                    try
                     {
-                        artEl.BeginAnimation(OpacityProperty, null);
-                        artEl.Opacity = 1;
-                        artEl.IsHitTestVisible = true;
+                        if (cachedLayoutVersion != layoutVersion || cachedTrackTransform == null)
+                        {
+                            cachedTrackTransform = trackElement.TransformToVisual(ArtistTransitionOverlay);
+                            cachedScroller = FindAncestor<ScrollViewer>(trackElement);
+                            cachedViewportTransform = cachedScroller?.TransformToVisual(ArtistTransitionOverlay);
+                            cachedLayoutVersion = layoutVersion;
+                        }
+                        var measured = cachedTrackTransform.TransformBounds(new Rect(0, 0, trackElement.ActualWidth, trackElement.ActualHeight));
+                        var viewport = cachedScroller is { ActualWidth: > 0, ActualHeight: > 0 } scroller && cachedViewportTransform != null
+                            ? cachedViewportTransform.TransformBounds(new Rect(0, 0, scroller.ActualWidth, scroller.ActualHeight))
+                            : new Rect(-10000, -10000, 20000, 20000);
+                        viewportFraction = HeroViewportOverlapFraction(measured, viewport);
+                        if (viewportFraction <= 0) lost = true;
+                        else liveToRect = measured;
                     }
+                    catch { lost = true; }
                 }
-                // Reveal gate: hold the flown overlay over the art target until the
-                // async album load for THIS navigation has landed â€” otherwise the
-                // provisional-art swap and the rows pop show mid-zoom. Capped at
-                // 500ms (genuinely empty albums, or a user who navigated away
-                // mid-morph, must never hold the overlay forever).
-                if (ViewModel?.CurrentView != "album_detail" || IsAlbumDataReady())
+                else lost = true;
+
+                if (lost && lostAtT < 0) lostAtT = t;
+                double occlusionFactor = 1.0 - viewportFraction;
+                double approach = SmoothStep(0.35, 1.0, eased);
+                double dimAmount = occlusionFactor * 0.48 * approach;
+                double mediaOpacity = 1.0;
+                if (lostAtT >= 0)
                 {
-                    Reveal();
-                    return;
+                    double remaining = Math.Max(0.05, 1.0 - lostAtT);
+                    double lostProgress = Math.Clamp((t - lostAtT) / remaining, 0.0, 1.0);
+                    mediaOpacity = Math.Clamp(1.0 - lostProgress, 0.0, 1.0);
+                    dimAmount = Math.Max(dimAmount, lostProgress * 0.65);
                 }
-                var gate = new System.Windows.Threading.DispatcherTimer { Interval = MotionTokens.RevealGatePoll };
-                var deadline = DateTime.UtcNow + MotionTokens.RevealGateCap;
-                long gateGen = _navGen;
-                gate.Tick += (_, _) =>
+                finalDim = dimAmount;
+                finalFraction = viewportFraction;
+                HeroMediaMorphBorder.Opacity = mediaOpacity;
+                HeroMediaMorphScrim.Opacity = dimAmount;
+
+                double curX = fromRect.X + (liveToRect.X - fromRect.X) * eased;
+                double curY = fromRect.Y + (liveToRect.Y - fromRect.Y) * eased;
+                double curW = fromRect.Width + (liveToRect.Width - fromRect.Width) * eased;
+                double curH = fromRect.Height + (liveToRect.Height - fromRect.Height) * eased;
+                double scaleX = Math.Clamp(curW / naturalW, 0.05, 2.0);
+                double scaleY = Math.Clamp(curH / naturalH, 0.05, 2.0);
+                HeroMediaScale.ScaleX = scaleX;
+                HeroMediaScale.ScaleY = scaleY;
+                HeroMediaTranslate.X = curX;
+                HeroMediaTranslate.Y = curY;
+                if (albumClip != null)
                 {
-                    if (!NavGate.IsCurrent(gateGen))
+                    double visualRadius = fromRadius + (toRadius - fromRadius) * eased;
+                    double compensated = Math.Clamp(visualRadius / Math.Max(scaleX, 0.05), 0.0, 140.0);
+                    albumClip.RadiusX = compensated;
+                    albumClip.RadiusY = compensated;
+                }
+
+                if (t >= 1.0)
+                {
+                    CompositionTarget.Rendering -= handler;
+                    trackElement.LayoutUpdated -= layoutHandler;
+                    if (gen != _navGen)
                     {
-                        gate.Stop();
+                        ResetHeroMediaFlight();
+                        RestoreHiddenForwardHeroSource();
+                        RestoreHiddenReverseCard();
+                        _heroTransitionPending = false;
+                        _isBackTransitioning = false;
+                        Mouse.OverrideCursor = null;
+                        Cursor = null;
+                        _heroUnblockTimer?.Stop();
+                        ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
                         return;
                     }
-                    if (ViewModel?.CurrentView != "album_detail" || IsAlbumDataReady() || DateTime.UtcNow >= deadline)
-                    {
-                        gate.Stop();
-                        Reveal();
-                    }
-                };
-                gate.Start();
-            };
-        }
-        else
-        {
-            // Fade ArtistDetailView in simultaneously
-            ArtistDetailView.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, duration) { EasingFunction = ease });
-
-            // Reveal surrounding content in parallel
-            RevealDetailMix(null);
-
-            morphAnim.Completed += (_, _) =>
+                    onCompleted();
+                    HeroMediaMorphBorder.Visibility = Visibility.Collapsed;
+                    HeroMediaMorphBorder.Opacity = 1.0;
+                    if (finalDim > 0.02 && finalFraction > 0.05)
+                        RecoverLandedArtworkDim(trackElement, finalDim);
+                }
+            }
+            catch { }
+            finally
             {
-                ArtistDetailCircle.Opacity = 1;
-                RestoreHiddenForwardHeroSource();
-                ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
-                ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
-                ArtistTransitionOverlay.Opacity = 1;
-            };
-        }
+                // Leak guard: if the body threw before reaching the t>=1
+                // completion check on the final frame, still unsubscribe —
+                // a leaked Rendering/LayoutUpdated handler would tax every
+                // subsequent scroll frame. (Conceal restore then falls back
+                // to the 1s unblock timer, which restores the card.)
+                if (stopwatch.Elapsed.TotalMilliseconds >= Math.Max(1, durationMs))
+                {
+                    CompositionTarget.Rendering -= handler;
+                    trackElement.LayoutUpdated -= layoutHandler;
+                }
+            }
+        };
+        CompositionTarget.Rendering += handler;
+    }
 
-        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.YProperty, morphAnim);
+    private void ResetHeroMediaFlight()
+    {
+        HeroMediaScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        HeroMediaScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        HeroMediaScale.ScaleX = 1;
+        HeroMediaScale.ScaleY = 1;
+        HeroMediaScale.CenterX = 0;
+        HeroMediaScale.CenterY = 0;
+        HeroMediaTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        HeroMediaTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        HeroMediaTranslate.X = 0;
+        HeroMediaTranslate.Y = 0;
+        HeroMediaMorphScrim.Opacity = 0;
+        HeroMediaMorphBorder.Visibility = Visibility.Collapsed;
+    }
+
+    private void ResetHeroFlightTransforms()
+    {
+        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        ArtistTransitionScale.ScaleX = 1;
+        ArtistTransitionScale.ScaleY = 1;
+        ArtistTransitionScale.CenterX = 0;
+        ArtistTransitionScale.CenterY = 0;
+        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        ArtistTransitionTranslate.X = 0;
+        ArtistTransitionTranslate.Y = 0;
     }
 
     // True once the async album load for the in-flight forward hero has landed
@@ -3550,7 +6570,7 @@ InitializeComponent();
         && string.Equals(vm.CurrentAlbumArtist, _albumTransitionArtist, StringComparison.Ordinal)
         && vm.AlbumDetailTracks.Count > 0;
 
-    private void ArtistDetailBack_Click(object sender, RoutedEventArgs e)
+    private async void ArtistDetailBack_Click(object sender, RoutedEventArgs e)
     {
         if (ViewModel is not { } vm) return;
         _navGen = NavGate.NewNavigation();
@@ -3568,27 +6588,14 @@ InitializeComponent();
         AlbumArtLoader.SetScrollingActive(false);
 
         var converter = new Converters.ArtistImageConverter();
-        var imageSource = converter.Convert(_artistTransitionArtistName, typeof(object), "full", System.Globalization.CultureInfo.InvariantCulture) as ImageSource
-            ?? _defaultArtistImage
-            ?? CreateDefaultArtistImage();
-
-        if (imageSource == null)
-        {
-            LogHelper.LogInfo("HeroTransition back: FALLBACK - no image");
-            vm.GoBackCommand.Execute(null);
-            return;
-        }
+        // "full-null": real artwork only - never the pre-rendered default bitmap,
+        // so the return flight shows the identical XAML placeholder as the
+        // grid card and detail header (no asset swap/snap on landing).
+        var imageSource = converter.Convert(_artistTransitionArtistName, typeof(object), "full-null", System.Globalization.CultureInfo.InvariantCulture) as ImageSource;
 
         LogHelper.LogInfo("HeroTransition back: starting reverse");
 
-        var target = ArtistDetailCircle ?? FindArtistDetailCircle();
-        if (target != null)
-        {
-            _artistTransitionTargetPos = target.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
-            _artistTransitionTargetSize = new Size(target.ActualWidth, target.ActualHeight);
-        }
-
-        StartReverseTransition(imageSource);
+        await StartReverseTransition(imageSource);
     }
 
     // Reverse-flight image for album transitions: must be the SAME canonical
@@ -3601,6 +6608,8 @@ InitializeComponent();
     // 4) the neutral placeholder.
     private ImageSource? ResolveReverseAlbumImage()
     {
+        if (AlbumDetailHeroImage?.Source != null)
+            return AlbumDetailHeroImage.Source;
         var artEl = AlbumDetailArtBorder ?? FindAlbumDetailArt();
         if (artEl is Border artBorder && artBorder.Background is ImageBrush artBrush && artBrush.ImageSource != null)
             return artBrush.ImageSource;
@@ -3628,7 +6637,7 @@ InitializeComponent();
         return loader?.GetDefaultAlbumArt();
     }
 
-    private void AlbumDetailBack_Click(object sender, RoutedEventArgs e)
+    private async void AlbumDetailBack_Click(object sender, RoutedEventArgs e)
     {
         if (ViewModel is not { } vm) return;
         _navGen = NavGate.NewNavigation();
@@ -3654,86 +6663,75 @@ InitializeComponent();
 
         LogHelper.LogInfo($"HeroTransition back: album='{_artistTransitionArtistName}' srcW={_artistTransitionSourceSize.Width}");
 
-        var target = AlbumDetailArtBorder ?? FindAlbumDetailArt();
-        if (target != null)
-        {
-            target.BeginAnimation(OpacityProperty, null);
-            target.Opacity = 0;
-            _artistTransitionTargetPos = target.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
-            _artistTransitionTargetSize = new Size(target.ActualWidth, target.ActualHeight);
-        }
+        // NOTE: AlbumDetailArtBorder is intentionally NOT hidden here. The
+        // flying card is staged over it in StartReverseTransition before
+        // the detail view hides; hiding it now left a blank gap for the
+        // whole 120ms exit phase (appear/disappear/reappear flicker).
 
-        StartReverseTransition(imageSource);
+        await StartReverseTransition(imageSource);
     }
 
-    // Hides the artist landing-page pieces with small offsets, then cascades them
-    // back during the cover flight (BackRow/Info lead, content block follows, the
-    // landing card closes as the overlay melts). Mirrors the forward mix-reveal
-    // language (BackRow -10 / Info +16). The avatar circle stays put as the anchor.
-    // Runs synchronously inside the back click, so the first presented frame is
-    // already staged. Cleanup: EnsureDetailPageOpacity.ResetChild zeroes bases on
-    // the next arrival; ResetArtistTransition restores them at the next start.
-    private void PrepareArtistReverseReveal()
+    // Pre-stage the flying card at the detail rect BEFORE the departing
+    // view hides / CurrentView switches: on the exact synchronous frame
+    // the detail art disappears, the hero card is already visible there.
+    private void StageHeroMediaCardAt(ImageSource? artwork, bool isCircular, Rect rect)
     {
-        var ease = MotionTokens.EaseOut;
-        void StageIn(FrameworkElement? fe, double offsetY, TimeSpan begin, TimeSpan dur)
+        try
         {
-            if (fe == null) return;
-            fe.BeginAnimation(OpacityProperty, null);
-            fe.Opacity = 0;
-            TranslateTransform? tr = fe.RenderTransform as TranslateTransform;
-            if (tr == null)
-            {
-                tr = new TranslateTransform();
-                fe.RenderTransform = tr;
-            }
-            else
-                tr.BeginAnimation(TranslateTransform.YProperty, null);
-            tr.Y = offsetY;
-            var fade = new DoubleAnimation(1.0, dur)
-            {
-                BeginTime = begin,
-                EasingFunction = ease
-            };
-            fe.BeginAnimation(OpacityProperty, fade);
-            var rise = new DoubleAnimation(0.0, dur)
-            {
-                BeginTime = begin,
-                EasingFunction = ease
-            };
-            tr.BeginAnimation(TranslateTransform.YProperty, rise);
+            double w = Math.Max(1, rect.Width);
+            double h = Math.Max(1, rect.Height);
+            HeroMediaMorphBorder.Width = w;
+            HeroMediaMorphBorder.Height = h;
+            HeroMediaImage.Source = artwork;
+            HeroArtistPlaceholder.Visibility = isCircular && artwork == null ? Visibility.Visible : Visibility.Collapsed;
+            RenderOptions.SetBitmapScalingMode(HeroMediaImage, BitmapScalingMode.HighQuality);
+            HeroMediaMorphBorder.Clip = isCircular
+                ? new System.Windows.Media.EllipseGeometry(new Point(w / 2, h / 2), w / 2, h / 2)
+                : new System.Windows.Media.RectangleGeometry(new Rect(0, 0, w, h), 18, 18);
+            ArtistTransitionOverlay.Opacity = 1.0;
+            ArtistTransitionOverlay.Visibility = Visibility.Visible;
+            Canvas.SetLeft(HeroMediaMorphBorder, 0);
+            Canvas.SetTop(HeroMediaMorphBorder, 0);
+            HeroMediaScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            HeroMediaScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            HeroMediaTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+            HeroMediaTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            HeroMediaScale.CenterX = 0;
+            HeroMediaScale.CenterY = 0;
+            HeroMediaScale.ScaleX = 1;
+            HeroMediaScale.ScaleY = 1;
+            HeroMediaTranslate.X = rect.X;
+            HeroMediaTranslate.Y = rect.Y;
+            HeroMediaMorphScrim.Opacity = 0;
+            HeroMediaImage.BeginAnimation(UIElement.OpacityProperty, null);
+            HeroMediaImage.Opacity = 1.0;
+            HeroMediaImage.Visibility = Visibility.Visible;
+            HeroMediaMorphBorder.Opacity = 1.0;
+            HeroMediaMorphBorder.Visibility = Visibility.Visible;
         }
-        StageIn(ArtistDetailBackRow, -10, MotionTokens.ReverseRevealLead, MotionTokens.ReverseRevealLeadDuration);
-        StageIn(ArtistDetailInfo, 16, MotionTokens.ReverseRevealLead, MotionTokens.ReverseRevealLeadDuration);
-        // The content host (which holds the album card we are flying back to) must
-        // stay hidden for the whole flight. Revealing it during the morph put a
-        // second copy of the cover behind the flying one. It is revealed at landing.
-        ArtistDetailContentHost.BeginAnimation(OpacityProperty, null);
-        ArtistDetailContentHost.Opacity = 0;
-        if (ArtistDetailContentHost.RenderTransform is TranslateTransform hostTransform)
-        {
-            hostTransform.BeginAnimation(TranslateTransform.YProperty, null);
-            hostTransform.Y = 24;
-        }
+        catch { }
     }
 
-    private void StartReverseTransition(ImageSource imageSource)
+    private async System.Threading.Tasks.Task StartReverseTransition(ImageSource? imageSource)
     {
         // Block all input (clicks + Escape) until the back animation finishes.
         _isBackTransitioning = true;
-        if (TransitionInputBlocker != null)
-            TransitionInputBlocker.Visibility = Visibility.Visible;
+        _heroTransitionPending = true;
+        // No input lock / wait cursor during the return flight: scrolling
+        // and interaction stay live immediately (re-entry is still guarded
+        // programmatically by _isBackTransitioning).
 
-        // Safety net: never leave input blocked if the animation is cancelled for any reason.
-        long unblockGen = _navGen;
+        // Safety net: never leave input blocked (or the target artwork
+        // hidden) if the animation is cancelled for any reason.
         var unblockTimer = new System.Windows.Threading.DispatcherTimer { Interval = MotionTokens.BackUnblockTimeout };
+        _heroUnblockTimer = unblockTimer;
         unblockTimer.Tick += (_, _) =>
         {
             unblockTimer.Stop();
-            if (!NavGate.IsCurrent(unblockGen)) return;
+            if (!ReferenceEquals(_heroUnblockTimer, unblockTimer)) return;
             _isBackTransitioning = false;
-            // Safety net: never leave the artist content host hidden if the morph
-            // was cancelled/interrupted before its Completed handler ran.
+            _heroTransitionPending = false;
+            RestoreHiddenReverseCard();
             ArtistDetailContentHost.BeginAnimation(OpacityProperty, null);
             ArtistDetailContentHost.Opacity = 1;
             if (ArtistDetailContentHost.RenderTransform is TranslateTransform restoreTransform)
@@ -3741,182 +6739,166 @@ InitializeComponent();
                 restoreTransform.BeginAnimation(TranslateTransform.YProperty, null);
                 restoreTransform.Y = 0;
             }
-            if (TransitionInputBlocker != null)
-                TransitionInputBlocker.Visibility = Visibility.Collapsed;
+            Mouse.OverrideCursor = null;
+            Cursor = null;
+            ResetHeroMediaFlight();
+            ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
         };
         unblockTimer.Start();
 
-        var duration = MotionTokens.HeroMorph;
-        var ease = MotionTokens.EaseOut;
-
-        // Save album transition state before ResetArtistTransition clears animations
         bool wasAlbumTransition = _isAlbumTransition;
-        ResetArtistTransition();
+        FrameworkElement departingView = wasAlbumTransition ? AlbumDetailView : ArtistDetailView;
+
+        // Phase 1: detail metadata scales .975 + fades out in 120ms.
+        await PlayDetailContentExitAsync(departingView);
+
+        // Measure the detail artwork in hero-overlay space BEFORE hiding the
+        // departing view (same Visual that hosts the flying border).
+        var destArtEl = wasAlbumTransition
+            ? (AlbumDetailArtBorder ?? FindAlbumDetailArt())
+            : (ArtistDetailCircle ?? FindArtistDetailCircle());
+        Rect destRect;
+        if (destArtEl != null && destArtEl.ActualWidth > 0)
+        {
+            destRect = RectInHeroOverlay(destArtEl);
+        }
+        else if (destArtEl != null)
+        {
+            // Outer container not yet arranged (e.g. inner Image collapsed):
+            // use its explicit 256 design size at its translated position,
+            // never a stale stored rect.
+            var destTopLeft = destArtEl.TranslatePoint(new Point(0, 0), ArtistTransitionOverlay);
+            double destFallback = wasAlbumTransition ? Math.Max(destArtEl.Width, 256) : 256;
+            destRect = new Rect(destTopLeft, new Size(destFallback, destFallback));
+        }
+        else
+        {
+            destRect = new Rect(_artistTransitionTargetPos, _artistTransitionTargetSize);
+        }
+        _artistTransitionTargetPos = destRect.TopLeft;
+        _artistTransitionTargetSize = destRect.Size;
+
+        ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
+        ArtistTransitionOverlay.Opacity = 1;
+        ResetHeroMediaFlight();
         _isAlbumTransition = wasAlbumTransition;
 
-        if (_isAlbumTransition)
-            AlbumDetailView.RenderTransform = null;
-        else
-            ArtistDetailView.RenderTransform = null;
+        // Zero-gap staging + pre-conceal arm (same synchronous frame as the
+        // hide below): the flying card is already visible at destRect when
+        // the detail view disappears, and the target card is concealed at
+        // its first layout pass before it can paint.
+        StageHeroMediaCardAt(imageSource, !wasAlbumTransition, destRect);
+        if (wasAlbumTransition && ViewModel != null)
+            ViewModel.ReverseConcealedAlbumKey = $"{_albumTransitionAlbumName}\u001f{_albumTransitionArtist}";
 
-        double targetSize = _artistTransitionTargetSize.Width;
+        FrameworkElement hiddenDetailView = wasAlbumTransition ? AlbumDetailView : ArtistDetailView;
+        hiddenDetailView.BeginAnimation(OpacityProperty, null);
+        hiddenDetailView.Opacity = 0;
+        hiddenDetailView.RenderTransform = Transform.Identity;
 
-        // Show the overlay sitting exactly on the big detail element
-        ArtistTransitionImage.Source = imageSource;
-        ArtistTransitionOverlay.Opacity = 1.0;
-        ArtistTransitionOverlay.Visibility = Visibility.Visible;
-
-        Canvas.SetLeft(ArtistTransitionGrid, _artistTransitionTargetPos.X);
-        Canvas.SetTop(ArtistTransitionGrid, _artistTransitionTargetPos.Y);
-        ArtistTransitionGrid.Width = targetSize;
-        ArtistTransitionGrid.Height = targetSize;
-
-        ArtistTransitionScale.CenterX = targetSize / 2;
-        ArtistTransitionScale.CenterY = targetSize / 2;
-
-        if (_isAlbumTransition)
-        {
-            ArtistTransitionGrid.Clip = new System.Windows.Media.RectangleGeometry(new Rect(0, 0, targetSize, targetSize));
-        }
-        else
-        {
-            ArtistTransitionClip.Center = new Point(targetSize / 2, targetSize / 2);
-            ArtistTransitionClip.RadiusX = targetSize / 2;
-            ArtistTransitionClip.RadiusY = targetSize / 2;
-            ArtistTransitionGrid.Clip = ArtistTransitionClip;
-        }
-
-        ArtistTransitionScale.ScaleX = 1.0;
-        ArtistTransitionScale.ScaleY = 1.0;
-        ArtistTransitionTranslate.X = 0.0;
-        ArtistTransitionTranslate.Y = 0.0;
-
-        // Hide the detail view so the previous view shows underneath
-        if (_isAlbumTransition)
-        {
-            AlbumDetailView.BeginAnimation(OpacityProperty, null);
-            AlbumDetailView.Opacity = 0;
-        }
-        else
-        {
-            ArtistDetailView.BeginAnimation(OpacityProperty, null);
-            ArtistDetailView.Opacity = 0;
-        }
-
-        // Navigate back immediately so the underlying list is active and visible
         ViewModel?.GoBackCommand.Execute(null);
 
-        // Re-measure the source card at its CURRENT position (the list may have been
-        // re-laid out or re-virtualized while the detail page was open) and hide it
-        // for the flight so the morphing overlay never doubles with the real card.
-        ReMeasureReverseSource();
-
-        // Staged reverse reveal (album -> artist only): the landing page takes part
-        // in the transition instead of sitting fully visible behind the flight.
-        if (_isAlbumTransition && string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal))
-            PrepareArtistReverseReveal();
-
-        // Morph overlay from detail element back to grid position
-        double scale = Math.Clamp(_artistTransitionSourceSize.Width / targetSize, 0.1, 1.5);
-        var sourceCenter = new Point(
-            _artistTransitionSourcePos.X + _artistTransitionSourceSize.Width / 2,
-            _artistTransitionSourcePos.Y + _artistTransitionSourceSize.Height / 2);
-        var targetCenter = new Point(
-            _artistTransitionTargetPos.X + targetSize / 2,
-            _artistTransitionTargetPos.Y + targetSize / 2);
-
-        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(scale, duration) { EasingFunction = ease });
-        ArtistTransitionScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(scale, duration) { EasingFunction = ease });
-        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(sourceCenter.X - targetCenter.X, duration) { EasingFunction = ease });
-
-        // Capture this BEFORE the stash-restore block below clears _isAlbumTransition:
-        // the morph's Completed callback runs later and would otherwise see false.
-        bool arrivingFromAlbumDetail = _isAlbumTransition &&
-            string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal);
-
-        if (arrivingFromAlbumDetail)
+        if (departingView.Visibility == Visibility.Collapsed)
         {
-            // The flying cover is opaque; landing card must NOT be visible underneath
-            // during the morph (that is the double-image). Bring the content host back
-            // only after the overlay is gone, already at full opacity so it cannot pop.
-            if (_hiddenReverseCard != null) RestoreHiddenReverseCard();
+            var hiddenMetadata = FindNamedDescendant(departingView, "DetailHeroMetadataPanel")
+                ?? FindNamedDescendant(departingView, wasAlbumTransition ? "AlbumDetailInfo" : "ArtistDetailInfo");
+            if (hiddenMetadata != null) ResetElementScaleFade(hiddenMetadata);
+            ResetElementScaleFade(departingView);
         }
-        var morphAnim = new DoubleAnimation(sourceCenter.Y - targetCenter.Y, duration) { EasingFunction = ease };
-        morphAnim.Completed += (_, _) =>
+        RestoreDetailTrackLists();
+
+        // Resolve + measure the target card at rest in overlay space; hide
+        // ONLY its artwork element (card/text stay, text fades in at t=90ms).
+        if (!ReMeasureReverseSource())
         {
+            await System.Threading.Tasks.Task.Delay(16);
+            try { ContentGrid.UpdateLayout(); } catch { }
+            ReMeasureReverseSource();
+        }
+        Rect targetRect = new Rect(_artistTransitionSourcePos, _artistTransitionSourceSize);
+        bool arrivedFromAlbumDetail = wasAlbumTransition &&
+            string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal);
+        RunMediaHeroFlight(imageSource, isCircular: !wasAlbumTransition, destRect, targetRect, 18, 12, 300, () =>
+        {
+            _heroUnblockTimer?.Stop();
+            ResetHeroMediaFlight();
+            RestoreHiddenReverseTargetArt();
             RestoreHiddenReverseCard();
             ArtistTransitionOverlay.Visibility = Visibility.Collapsed;
             ArtistTransitionOverlay.BeginAnimation(OpacityProperty, null);
             ArtistTransitionOverlay.Opacity = 1;
-            if (arrivingFromAlbumDetail)
-            {
-                // Overlay is gone; reveal the host instantly at full opacity so the
-                // landing card is there in the same frame - no double, no gap.
-                ArtistDetailContentHost.BeginAnimation(OpacityProperty, null);
-                ArtistDetailContentHost.Opacity = 1;
-                if (ArtistDetailContentHost.RenderTransform is TranslateTransform hostTransform)
-                {
-                    hostTransform.BeginAnimation(TranslateTransform.YProperty, null);
-                    hostTransform.Y = 0;
-                }
-            }
             _isAlbumTransition = false;
             _albumTransitionTrack = null;
+            _heroTransitionPending = false;
             _isBackTransitioning = false;
-            if (TransitionInputBlocker != null)
-                TransitionInputBlocker.Visibility = Visibility.Collapsed;
-            // Safety net: if the view never actually changed (silent no-op GoBack
-            // on a duplicate history top), the detail page hidden for the flight
-            // would stay invisible forever â€” restore it so a ghost empty page is
-            // impossible. Harmless otherwise (already visible pages ignore it).
+            Mouse.OverrideCursor = null;
+            Cursor = null;
             if (string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal))
             {
                 ArtistDetailView.BeginAnimation(OpacityProperty, null);
                 ArtistDetailView.Opacity = 1;
             }
-        };
-        ArtistTransitionTranslate.BeginAnimation(TranslateTransform.YProperty, morphAnim);
-
-        // If this reverse returns from an album detour to the artist page, the album
-        // entry overwrote the shared hero slot â€” restore the stashed artist state now
-        // that ReMeasureReverseSource (which needs the album state) has run, so the
-        // NEXT back (artist -> grid) still has its own reverse animation.
-        if (_isAlbumTransition && _stashedArtistHero != null &&
-            string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal))
-        {
-            var s = _stashedArtistHero.Value;
-            _artistTransitionArtistName = s.Name;
-            _artistTransitionSourcePos = s.Pos;
-            _artistTransitionSourceSize = s.Size;
-            // Not s.IsAlbum: we are restoring an ARTIST context by construction
-            // (stashed on the artist page). A stale true would wrongly steer the
-            // artist reverse down the album branch for up to 260ms.
-            _isAlbumTransition = false;
-            _albumTransitionTrack = s.Track;
-            _artistDetailEnteredViaHero = s.ArtistViaHero;
-            _albumDetailEnteredViaHero = s.AlbumViaHero;
-            _stashedArtistHero = null;
-        }
+            // Album detour landed back on the artist page: restore the
+            // stashed artist hero state so the NEXT back still flies.
+            if (wasAlbumTransition && _stashedArtistHero != null &&
+                string.Equals(ViewModel?.CurrentView, "artist_detail", StringComparison.Ordinal))
+            {
+                var s = _stashedArtistHero.Value;
+                _artistTransitionArtistName = s.Name;
+                _artistTransitionSourcePos = s.Pos;
+                _artistTransitionSourceSize = s.Size;
+                _isAlbumTransition = false;
+                _albumTransitionTrack = s.Track;
+                _artistDetailEnteredViaHero = s.ArtistViaHero;
+                _albumDetailEnteredViaHero = s.AlbumViaHero;
+                _stashedArtistHero = null;
+            }
+        }, trackElement: _hiddenReverseTargetArt);
     }
 
-    // Called right after GoBack in the reverse transition: locates the card that
-    // started the hero in the now-visible list, re-measures it at its CURRENT
-    // position (scroll/virtualization may have moved it) and hides it so the
-    // overlay flies over an empty slot instead of doubling with the real card.
-    private void ReMeasureReverseSource()
+    private void SuppressReturningViewEntrance()
     {
-        RestoreHiddenReverseCard();
+        foreach (var panel in new[] { TabContent_Artists, TabContent_Albums, TabContent_Songs, TabContent_Genres, TabContent_Folders, TabSlideHost, ArtistDetailAlbumsPanel })
+        {
+            if (panel == null) continue;
+            try
+            {
+                panel.BeginAnimation(UIElement.OpacityProperty, null);
+                panel.Opacity = 1;
+                panel.RenderTransform = Transform.Identity;
+                // Forward fade-out disabled hit testing on the departing
+                // panel; restore it here so tabs are clickable on return.
+                panel.IsHitTestVisible = true;
+            }
+            catch { }
+        }
+        SuppressHomeEntranceTransforms();
+    }
 
+    private bool ReMeasureReverseSource()
+    {
+        // NOTE: never restore the concealed destination artwork here. It
+        // stays at Opacity=0 continuously from the pre-conceal watcher /
+        // first hide until the flight completes (or aborts/supersedes);
+        // restoring mid-flight caused the appear-disappear-reappear flicker.
         string name = _artistTransitionArtistName;
-        if (string.IsNullOrEmpty(name)) return;
+        if (string.IsNullOrEmpty(name)) return false;
 
+        // The returning view must be at its resting layout before measuring:
+        // any entrance slide/scale still running offsets the target rect.
+        SuppressReturningViewEntrance();
         try { ContentGrid.UpdateLayout(); } catch { }
 
         FrameworkElement? card = null;
         FrameworkElement? circle = null;
-        foreach (UIElement child in ContentGrid.Children)
+        // Prefer the currently visible artists host (Library ARTISTS tab or the
+        // standalone Artists page) so the return target is measured on the
+        // exact surface the user lands on, with its containers generated.
+        foreach (var host in new UIElement[] { TabContent_Artists, MainArtistsScroll })
         {
-            var hit = FindHeroSourceCard(child, name, _isAlbumTransition);
+            if (host == null || host.Visibility != Visibility.Visible) continue;
+            try { host.UpdateLayout(); } catch { }
+            var hit = FindHeroSourceCard(host, name, _isAlbumTransition);
             if (hit != null)
             {
                 card = hit.Value.Card;
@@ -3924,22 +6906,108 @@ InitializeComponent();
                 break;
             }
         }
+        if (card == null || circle == null)
+        {
+            foreach (UIElement child in ContentGrid.Children)
+            {
+                var hit = FindHeroSourceCard(child, name, _isAlbumTransition);
+                if (hit != null)
+                {
+                    card = hit.Value.Card;
+                    circle = hit.Value.Circle;
+                    break;
+                }
+            }
+        }
 
-        if (card == null || circle == null || !circle.IsVisible || circle.ActualWidth <= 0)
-            return; // Card not realized (scrolled out) â€” keep the stored position.
+        if (card == null || circle == null || !circle.IsVisible)
+            return false; // Card not realized (scrolled out) - keep the stored position.
+        if (circle.ActualWidth <= 0 && circle.DesiredSize.Width <= 0)
+            return false; // Not yet arranged - keep the stored position (retry path re-measures).
 
         try
         {
-            _artistTransitionSourcePos = circle.TransformToAncestor(ContentGrid).Transform(new Point(0, 0));
-            _artistTransitionSourceSize = new Size(circle.ActualWidth, circle.ActualHeight);
+            if (card.RenderTransform is ScaleTransform cardScale)
+            {
+                cardScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                cardScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                cardScale.ScaleX = 1;
+                cardScale.ScaleY = 1;
+            }
+            else if (card.RenderTransform is TransformGroup cardGroup)
+            {
+                foreach (var child in cardGroup.Children)
+                {
+                    if (child is ScaleTransform childScale)
+                    {
+                        childScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                        childScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                        childScale.ScaleX = 1;
+                        childScale.ScaleY = 1;
+                    }
+                }
+            }
+            try { ContentGrid.UpdateLayout(); } catch { }
+            // Measure the TRUE outer circular container (never the inner image):
+            // if ActualWidth still reads stale/zero after layout, fall back to
+            // its DesiredSize so the return flight lands at full card size.
+            var measured = RectInHeroOverlay(circle);
+            if (measured.Width <= 0 || measured.Height <= 0)
+            {
+                double fallbackSize = Math.Max(circle.DesiredSize.Width, circle.DesiredSize.Height);
+                if (fallbackSize <= 0) return false;
+                var circleTopLeft = circle.TranslatePoint(new Point(0, 0), ArtistTransitionOverlay);
+                measured = new Rect(circleTopLeft, new Size(fallbackSize, fallbackSize));
+            }
+            _artistTransitionSourcePos = measured.TopLeft;
+            _artistTransitionSourceSize = measured.Size;
         }
         catch
         {
-            return; // Disconnected visual â€” keep the stored position.
+            return false; // Disconnected visual - keep the stored position.
         }
 
-        _hiddenReverseCard = card;
-        card.Opacity = 0;
+        // Hide ONLY the artwork element for the whole flight; the card and
+        // its text fade in from t=90ms over 210ms underneath the flying tile.
+        _hiddenReverseTargetArt = circle;
+        circle.BeginAnimation(UIElement.OpacityProperty, null);
+        circle.Opacity = 0;
+        _hiddenReverseCardTexts.Clear();
+        if ((card as Border)?.Child is Panel cardPanel)
+        {
+            foreach (var text in cardPanel.Children.OfType<TextBlock>())
+            {
+                _hiddenReverseCardTexts.Add(text);
+                text.BeginAnimation(UIElement.OpacityProperty, null);
+                text.Opacity = 0;
+                var fadeIn = MotionTokens.SplineAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(210), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+                fadeIn.BeginTime = TimeSpan.FromMilliseconds(90);
+                Timeline.SetDesiredFrameRate(fadeIn, 120);
+                text.BeginAnimation(UIElement.OpacityProperty, fadeIn, HandoffBehavior.SnapshotAndReplace);
+            }
+        }
+        return true;
+    }
+
+    private void RestoreHiddenReverseTargetArt()
+    {
+        if (_hiddenReverseTargetArt is { } art)
+        {
+            art.BeginAnimation(OpacityProperty, null);
+            // ClearValue (not Opacity=1): removes the local hide so the
+            // reverse-conceal MultiBinding owns Opacity again — with the
+            // conceal key already cleared it evaluates to 1 immediately,
+            // and future flights conceal correctly instead of being
+            // overridden by a stale local 1.
+            art.ClearValue(UIElement.OpacityProperty);
+            _hiddenReverseTargetArt = null;
+        }
+        foreach (var text in _hiddenReverseCardTexts)
+        {
+            text.BeginAnimation(UIElement.OpacityProperty, null);
+            text.Opacity = 1;
+        }
+        _hiddenReverseCardTexts.Clear();
     }
 
     private (FrameworkElement Card, FrameworkElement Circle)? FindHeroSourceCard(
@@ -3964,6 +7032,10 @@ InitializeComponent();
                 // Album and genre cards are structurally identical (Grid 150 +
                 // ClipToBounds), but only album cards hold the artwork Image â€” the
                 // discriminator that keeps a genre card from stealing the match.
+                // After the Border+ImageBrush refactor the artwork carriers are
+                // brush-background Borders (albums: the square Border itself;
+                // artists: rounded Borders inside the wrapper Grid), so those
+                // are accepted alongside the legacy Image/ellipse shapes.
                 if (album)
                 {
                     if (sq.Clip is EllipseGeometry) goto nextChild;
@@ -3977,11 +7049,21 @@ InitializeComponent();
                     {
                         hasArtImage = true;
                     }
+                    else if (sq is Border brushBox && brushBox.Background is ImageBrush)
+                    {
+                        hasArtImage = true;
+                    }
                     if (!hasArtImage) goto nextChild;
                 }
                 else if (sq.Clip is not EllipseGeometry)
                 {
-                    goto nextChild;
+                    bool hasBrushBorder = false;
+                    if (sq is System.Windows.Controls.Grid ag)
+                    {
+                        foreach (var ac in ag.Children)
+                            if (ac is Border ab && ab.Background is ImageBrush) { hasBrushBorder = true; break; }
+                    }
+                    if (!hasBrushBorder) goto nextChild;
                 }
 
                 return (b, sq);
@@ -4006,11 +7088,12 @@ InitializeComponent();
 
     private void RestoreHiddenReverseCard()
     {
-        if (_hiddenReverseCard == null) return;
-        var card = _hiddenReverseCard;
-        _hiddenReverseCard = null;
-        card.BeginAnimation(OpacityProperty, null);
-        card.Opacity = 1;
+        // Single restore choke point for reverse concealment: clearing the
+        // binding key flips the destination artwork back to Opacity=1 in
+        // the same synchronous block as the hero collapse. (The card itself
+        // is never hidden whole - only its artwork element and texts are.)
+        if (ViewModel != null) ViewModel.ReverseConcealedAlbumKey = string.Empty;
+        RestoreHiddenReverseTargetArt();
     }
 
     private void ArtistAlbum_Click(object sender, MouseButtonEventArgs e)
@@ -4433,6 +7516,10 @@ InitializeComponent();
 
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
+        CloseActionFlyout();
+        CloseSpeedPitchPopupImmediate();
+        if (AddToPlaylistPopup.IsOpen || _isClosingPlaylistPopup)
+            CancelPlaylistPopupCloseAnimation();
         // A drag survives deactivation (Alt-Tab mid-gesture): cancelling here
         // is what snapped the card back and reverted the cursor every time the
         // window lost focus. The verdict is deferred to OnWindowActivated,
@@ -4467,12 +7554,13 @@ InitializeComponent();
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
+        CloseSpeedPitchPopupImmediate();
         if (WindowState == WindowState.Minimized)
         {
             // Same as deactivation: defer the verdict to OnWindowActivated.
             if (_queueIsDragging || _queueDragVisual != null || _queueCapturedElement != null)
             {
-                LogHelper.LogInfo("[QUEUE_DRAG] Minimized during drag â€” verdict deferred to Activated");
+                LogHelper.LogInfo("[QUEUE_DRAG] Minimized during drag — verdict deferred to Activated");
             }
             return;
         }
@@ -4482,7 +7570,20 @@ InitializeComponent();
             UpdateNativeCaptionButtonCutout();
             _glassDirty = false;
             RebuildGlassBackdropCache();
-            UpdateTracksScrollbarInset();
+        }));
+
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (WindowState == WindowState.Minimized) return;
+            ResetAllGridTransitionStates();
+            var (activeScroller, activeItems, activePanel, _) = FindActiveCollectionGrid();
+            if (activeScroller != null)
+            {
+                activePanel?.InvalidateMeasure();
+                activePanel?.InvalidateArrange();
+                activeItems?.UpdateLayout();
+                activeScroller.UpdateLayout();
+            }
         }));
     }
 
@@ -5665,9 +8766,30 @@ InitializeComponent();
         try
         {
             if (e.UIElement is FrameworkElement fe)
+            {
+                // Recycle: drop the departing cover before reuse; the ♫
+                // placeholder shows through until the new DataContext binds.
+                if (FindQueueArtworkImage(fe) is { } artwork)
+                {
+                    artwork.Source = null;
+                    artwork.Opacity = 1;
+                }
                 ResetQueueItemVisual(fe);
+            }
         }
         catch { }
+    }
+
+    private static Image? FindQueueArtworkImage(DependencyObject root)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(root, i);
+            if (child is Image image) return image;
+            if (FindQueueArtworkImage(child) is { } nested) return nested;
+        }
+        return null;
     }
 
     private void QueueListBox_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -5713,6 +8835,26 @@ InitializeComponent();
         }
     }
 
+    private int _queueAnimGeneration;
+
+    private TranslateTransform EnsureQueueTranslateTransform(ScaleTransform scale)
+    {
+        if (QueueDrawerPanel!.RenderTransform is TransformGroup group)
+        {
+            var existing = group.Children.OfType<TranslateTransform>().FirstOrDefault();
+            if (existing != null) return existing;
+            var created = new TranslateTransform();
+            group.Children.Add(created);
+            return created;
+        }
+        var translate = new TranslateTransform();
+        var newGroup = new TransformGroup();
+        newGroup.Children.Add(scale);
+        newGroup.Children.Add(translate);
+        QueueDrawerPanel.RenderTransform = newGroup;
+        return translate;
+    }
+
     private void AnimateQueueDrawerToggle(bool open)
     {
         if (QueueDrawerOverlay == null || QueueDrawerPanel == null || QueueDrawerBackdrop == null) return;
@@ -5720,50 +8862,57 @@ InitializeComponent();
         var scale = QueueDrawerScale;
         if (scale == null) return;
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var translate = EnsureQueueTranslateTransform(scale);
+        int generation = ++_queueAnimGeneration;
 
         if (open)
         {
+            // Pre-animation state first; storyboard starts at Loaded priority
+            // so layout completes before the first frame paints.
             QueueDrawerOverlay.Visibility = Visibility.Visible;
             QueueDrawerBackdrop.BeginAnimation(OpacityProperty, null);
-            QueueDrawerBackdrop.Opacity = 1;
+            QueueDrawerBackdrop.Opacity = 0;
+            QueueDrawerPanel.BeginAnimation(OpacityProperty, null);
+            QueueDrawerPanel.Opacity = 0;
+            scale.ScaleX = 0.96;
+            scale.ScaleY = 0.96;
+            translate.Y = 12;
 
-            // Scale: 0.88 → 1
-            var scaleAnim = new DoubleAnimation(0.88, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
-            scale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim);
-            scale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim);
-
-            // Fade panel in: 0 → 1 (on the card only)
-            QueueDrawerPanel.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
-
-            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () =>
+            Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (generation != _queueAnimGeneration) return;
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                QueueDrawerBackdrop.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd });
+                QueueDrawerPanel.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd });
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.96, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd });
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.96, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd });
+                translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd });
                 RefreshQueueHighlight();
                 if (ViewModel?.CurrentTrack != null)
                 {
                     QueueListBox?.ScrollIntoView(ViewModel.CurrentTrack);
                 }
-            });
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
         }
         else
         {
             CancelQueueDrag("QueueDrawerClosing");
             var closeEase = new CubicEase { EasingMode = EasingMode.EaseIn };
-            var dur = TimeSpan.FromMilliseconds(200);
 
-            // Scale: 1 → 0.88
-            var scaleOut = new DoubleAnimation(1.0, 0.88, dur) { EasingFunction = closeEase };
-            scale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleOut);
-            scale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleOut);
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(scale.ScaleX, 0.96, TimeSpan.FromMilliseconds(150)) { EasingFunction = closeEase, FillBehavior = FillBehavior.HoldEnd });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(scale.ScaleY, 0.96, TimeSpan.FromMilliseconds(150)) { EasingFunction = closeEase, FillBehavior = FillBehavior.HoldEnd });
+            translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(translate.Y, 12, TimeSpan.FromMilliseconds(150)) { EasingFunction = closeEase, FillBehavior = FillBehavior.HoldEnd });
+            QueueDrawerBackdrop.BeginAnimation(OpacityProperty, new DoubleAnimation(QueueDrawerBackdrop.Opacity, 0, TimeSpan.FromMilliseconds(150)) { EasingFunction = closeEase, FillBehavior = FillBehavior.HoldEnd });
 
-            // Fade panel out: 1 → 0
-            var fadeOut = new DoubleAnimation(QueueDrawerPanel.Opacity, 0, dur) { EasingFunction = closeEase };
+            var fadeOut = new DoubleAnimation(QueueDrawerPanel.Opacity, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = closeEase, FillBehavior = FillBehavior.HoldEnd };
             fadeOut.Completed += (_, _) =>
             {
+                if (generation != _queueAnimGeneration) return;
                 QueueDrawerOverlay.Visibility = Visibility.Collapsed;
                 // Reset for next open
-                scale.ScaleX = 0.88;
-                scale.ScaleY = 0.88;
+                scale.ScaleX = 0.96;
+                scale.ScaleY = 0.96;
+                translate.Y = 12;
                 QueueDrawerPanel.BeginAnimation(OpacityProperty, null);
                 QueueDrawerPanel.Opacity = 1;
                 QueueDrawerBackdrop.BeginAnimation(OpacityProperty, null);
@@ -5818,8 +8967,473 @@ InitializeComponent();
     {
         ViewModel?.OpenFullPlayerCommand.Execute(null);
     }
-    private void CloseModal_Click(object sender, RoutedEventArgs e) => ViewModel?.CloseTopmostOverlay();
-    private void ModalBackdrop_Click(object sender, MouseButtonEventArgs e) => ViewModel?.CloseTopmostOverlay();
+    private void CloseModal_Click(object sender, RoutedEventArgs e)
+    {
+        // Queue-drawer backdrop presses arrive here as mouse events: consume
+        // the press without closing (the release handler closes), so the
+        // same click can never fall through to controls underneath.
+        if (e is MouseButtonEventArgs) e.Handled = true;
+        else CloseModalAnimated();
+    }
+
+    private void ModalBackdrop_Click(object sender, MouseButtonEventArgs e)
+    {
+        // Consume the press on the backdrop. Closing here removed the
+        // backdrop before MouseLeftButtonUp, letting the release land on
+        // (and click) Favorites / Recent Play / etc. underneath.
+        e.Handled = true;
+    }
+
+    private void ModalBackdrop_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        // Consume the release first, then close - the click is fully owned
+        // by the backdrop for both halves of the press.
+        e.Handled = true;
+        CloseModalAnimated();
+    }
+
+    private bool _modalClosing;
+
+    private int _modalAnimGeneration;
+
+    private void CloseModalAnimated()
+    {
+        if (_modalClosing || ViewModel == null) return;
+        var panel = ViewModel.ShowEqualizer ? EqModalPanel
+            : ViewModel.ShowSoundEffects ? SoundEffectsModalPanel
+            : ViewModel.ShowPlaylistsOverlay ? PlaylistsModalPanel : null;
+        if (panel == null)
+        {
+            ViewModel.CloseTopmostOverlay();
+            return;
+        }
+        _modalClosing = true;
+        AnimateModalPanel(panel, exit: true, () =>
+        {
+            ViewModel.CloseTopmostOverlay();
+            panel.Opacity = 1;
+            ResetModalTransform(panel);
+            _modalClosing = false;
+        });
+    }
+
+    private void AnimateModalEntrance(Border? panel)
+    {
+        if (panel == null) return;
+        // Pre-animation state first, then start at Loaded priority so WPF
+        // finishes Measure/Arrange before the first frame - otherwise the
+        // layout pass eats the opening frames and it looks instantaneous.
+        var (scale, translate) = GetOrCreateModalTransform(panel);
+        var backdrop = GetModalBackdrop(panel);
+        scale.ScaleX = 0.96;
+        scale.ScaleY = 0.96;
+        translate.Y = 12;
+        panel.Opacity = 0;
+        if (backdrop != null) backdrop.Opacity = 0;
+        int generation = ++_modalAnimGeneration;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (generation != _modalAnimGeneration) return;
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var sb = new Storyboard();
+            AddModalAnim(sb, scale, "ScaleX", 0.96, 1.0, 220, ease);
+            AddModalAnim(sb, scale, "ScaleY", 0.96, 1.0, 220, ease);
+            AddModalAnim(sb, translate, "Y", 12, 0, 220, ease);
+            AddModalAnim(sb, panel, "Opacity", 0, 1, 200, ease);
+            if (backdrop != null) AddModalAnim(sb, backdrop, "Opacity", 0, 1, 180, ease);
+            sb.Begin();
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void AnimateModalPanel(Border panel, bool exit, Action? completed)
+    {
+        // Exit path: exact symmetric inverse of the entrance (0.96 / 12px).
+        int generation = ++_modalAnimGeneration;
+        var (scale, translate) = GetOrCreateModalTransform(panel);
+        var backdrop = GetModalBackdrop(panel);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+        var sb = new Storyboard();
+        AddModalAnim(sb, scale, "ScaleX", 1.0, 0.96, 150, ease);
+        AddModalAnim(sb, scale, "ScaleY", 1.0, 0.96, 150, ease);
+        AddModalAnim(sb, translate, "Y", 0, 12, 150, ease);
+        AddModalAnim(sb, panel, "Opacity", 1, 0, 140, ease);
+        if (backdrop != null) AddModalAnim(sb, backdrop, "Opacity", 1, 0, 150, ease);
+        if (completed != null)
+        {
+            sb.Completed += (_, _) =>
+            {
+                if (generation != _modalAnimGeneration) return;
+                completed();
+            };
+        }
+        sb.Begin();
+    }
+
+    private static void AddModalAnim(Storyboard sb, DependencyObject target, string property, double from, double to, double durationMs, System.Windows.Media.Animation.EasingFunctionBase ease)
+    {
+        var anim = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(durationMs)) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd };
+        Storyboard.SetTarget(anim, target);
+        Storyboard.SetTargetProperty(anim, new PropertyPath(property));
+        sb.Children.Add(anim);
+    }
+
+    private static (ScaleTransform Scale, TranslateTransform Translate) GetOrCreateModalTransform(Border panel)
+    {
+        panel.RenderTransformOrigin = new Point(0.5, 0.5);
+        TransformGroup group;
+        if (panel.RenderTransform is TransformGroup existingGroup)
+        {
+            group = existingGroup;
+        }
+        else
+        {
+            group = new TransformGroup();
+            if (panel.RenderTransform is ScaleTransform existingScale) group.Children.Add(existingScale);
+            else group.Children.Add(new ScaleTransform());
+            group.Children.Add(new TranslateTransform());
+            panel.RenderTransform = group;
+        }
+        var scale = group.Children.OfType<ScaleTransform>().FirstOrDefault() ?? new ScaleTransform();
+        var translate = group.Children.OfType<TranslateTransform>().FirstOrDefault() ?? new TranslateTransform();
+        if (!group.Children.Contains(scale)) group.Children.Add(scale);
+        if (!group.Children.Contains(translate)) group.Children.Add(translate);
+        return (scale, translate);
+    }
+
+    private static Border? GetModalBackdrop(Border panel)
+    {
+        return (panel.Parent as Panel)?.Children.OfType<Border>().FirstOrDefault(child => !ReferenceEquals(child, panel));
+    }
+
+    private static void ResetModalTransform(Border panel)
+    {
+        var (scale, translate) = GetOrCreateModalTransform(panel);
+        scale.ScaleX = 1;
+        scale.ScaleY = 1;
+        translate.Y = 0;
+    }
+
+
+
+
+    private readonly Dictionary<Slider, bool> _centerSnapping = new();
+
+    private void ApplyCenterSnap(Slider slider, double newValue, double? centerValue = null, double? snapRadiusOverride = null)
+    {
+        // Never mutate Value mid-drag (Thumb.DragDelta fighting = jitter);
+        // the release latch (PreviewMouseLeftButtonUp / DragCompleted) snaps
+        // exactly once on release. Keyboard/track-click snaps still apply.
+        if (Mouse.LeftButton == MouseButtonState.Pressed) return;
+        double center = centerValue ?? (slider.Minimum + slider.Maximum) / 2.0;
+        double snapRadius = snapRadiusOverride ?? (slider.Maximum - slider.Minimum) * 0.03;
+        if (_centerSnapping.TryGetValue(slider, out var busy) && busy) return;
+        if (Math.Abs(newValue - center) <= snapRadius && Math.Abs(slider.Value - center) > 1e-9)
+        {
+            // Defer to Input priority: Thumb.DragDelta overwrites Value
+            // synchronously after this handler, so snap after it settles.
+            slider.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (Mouse.LeftButton == MouseButtonState.Pressed) return;
+                if (_centerSnapping.TryGetValue(slider, out var busyNow) && busyNow) return;
+                if (Math.Abs(slider.Value - center) <= snapRadius)
+                {
+                    _centerSnapping[slider] = true;
+                    slider.Value = center;
+                    _centerSnapping.Remove(slider);
+                }
+            }), System.Windows.Threading.DispatcherPriority.Input);
+        }
+    }
+
+    private void RoundToHundredths(Slider slider)
+    {
+        if (_centerSnapping.TryGetValue(slider, out var busy) && busy) return;
+        double rounded = Math.Round(slider.Value, 2);
+        if (Math.Abs(rounded - slider.Value) > 1e-9)
+        {
+            _centerSnapping[slider] = true;
+            slider.Value = rounded;
+            _centerSnapping.Remove(slider);
+        }
+    }
+
+    private void EqBandSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (sender is Slider slider) ApplyCenterSnap(slider, e.NewValue);
+    }
+
+    private void PreampSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        ApplyCenterSnap(PreampSlider, e.NewValue);
+    }
+
+
+
+    private void BalanceSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        ApplyCenterSnap(BalanceSlider, e.NewValue);
+        UpdateBalanceReadout();
+    }
+
+
+    private void LoudnessSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        ApplyCenterSnap(LoudnessSlider, e.NewValue);
+    }
+
+    private void BalanceReset_Click(object sender, RoutedEventArgs e) => BalanceSlider.Value = (BalanceSlider.Minimum + BalanceSlider.Maximum) / 2.0;
+
+    private void UpdateBalanceReadout()
+    {
+        double v = BalanceSlider.Value;
+        BalanceReadoutText.Text = Math.Abs(v) < 0.005 ? "Center" : v < 0 ? $"L {Math.Round(Math.Abs(v) * 100)}%" : $"R {Math.Round(v * 100)}%";
+    }
+
+
+    private void PitchSlider_Loaded(object sender, RoutedEventArgs e)
+    {
+        // Collapse any stale near-center value (e.g. 0.01 restored from settings)
+        // to exact 1.00 on open so the readout never disagrees with the thumb.
+        ApplyCenterSnap(PitchSlider, PitchSlider.Value, 0);
+        RoundToHundredths(PitchSlider);
+    }
+
+    private void PitchSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        ApplyCenterSnap(PitchSlider, e.NewValue, 0);
+        RoundToHundredths(PitchSlider);
+    }
+
+
+
+    private void SpeedSlider_Loaded(object sender, RoutedEventArgs e)
+    {
+        ApplyCenterSnap(SpeedSlider, SpeedSlider.Value, 0);
+        RoundToHundredths(SpeedSlider);
+    }
+
+    private void SpeedSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        ApplyCenterSnap(SpeedSlider, e.NewValue, 0);
+        RoundToHundredths(SpeedSlider);
+    }
+
+
+    private void LyricsSettingsClose_Click(object sender, RoutedEventArgs e)
+    {
+        LyricsSettingsBackdrop.Visibility = Visibility.Collapsed;
+        LyricsSettingsPanel.Visibility = Visibility.Collapsed;
+        if (ViewModel != null) ViewModel.ShowLyricsSettings = false;
+    }
+
+    private void UpdateLyricsColorSwatches(string selected)
+    {
+        foreach (var border in FindVisualDescendants<Border>(LyricsSettingsPanel))
+        {
+            if (border.Tag is string tag && tag.StartsWith("#"))
+            {
+                bool isSelected = tag == selected;
+                border.BorderBrush = new SolidColorBrush(isSelected ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0, 0xFF, 0xFF, 0xFF));
+                border.BorderThickness = new Thickness(isSelected ? 2 : 0);
+            }
+        }
+    }
+
+    private static IEnumerable<T> FindVisualDescendants<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) yield return match;
+            foreach (var nested in FindVisualDescendants<T>(child)) yield return nested;
+        }
+    }
+
+    private bool _isClosingSpeedPitchPopup;
+    private DateTime _speedPitchPopupLastClosedUtc = DateTime.MinValue;
+
+    private CustomPopupPlacement[] SpeedPitchPopup_CustomPlacementCallback(Size popupSize, Size targetSize, Point targetOrigin)
+    {
+        // CustomPopupPlacement.Point is relative to the PlacementTarget's
+        // top-left corner, NOT to the window. Compute in target-relative
+        // coordinates, using the trigger's window-relative position only
+        // for the 16px edge clamps.
+        var anchor = SpeedPitchPopup.PlacementTarget as FrameworkElement;
+        double targetLeftInWindow = 0;
+        double targetTopInWindow = 0;
+        if (anchor != null)
+        {
+            var targetOriginInWindow = anchor.TransformToAncestor(this).Transform(new Point(0, 0));
+            targetLeftInWindow = targetOriginInWindow.X;
+            targetTopInWindow = targetOriginInWindow.Y;
+        }
+
+        // Right-align the popup to the trigger's right edge, then clamp so
+        // the popup stays >=16px inside both window edges.
+        double x = targetSize.Width - popupSize.Width;
+        x = Math.Clamp(x, 16 - targetLeftInWindow, ActualWidth - 16 - popupSize.Width - targetLeftInWindow);
+
+        // Above the trigger (the -8 accounts for the card's outer shadow
+        // margin); flip below only near the very top of the window.
+        double y = -popupSize.Height - 8;
+        if (targetTopInWindow - popupSize.Height < 16)
+            y = targetSize.Height + 8;
+
+        return new[]
+        {
+            new CustomPopupPlacement(new Point(x, y), PopupPrimaryAxis.Horizontal)
+        };
+    }
+
+    private void MainWindow_PreviewMouseDownForSpeedPitch(object sender, MouseButtonEventArgs e)
+    {
+        if (!SpeedPitchPopup.IsOpen || _isClosingSpeedPitchPopup) return;
+        if (IsInsideElement(e.OriginalSource, SpeedPitchPopupCard)) return;
+        if (IsInsideElement(e.OriginalSource, MiniSpeedPitchButton)) return;
+        if (IsInsideElement(e.OriginalSource, FpSpeedPitchButton)) return;
+        BeginCloseSpeedPitchPopup();
+    }
+
+    private void DetachSpeedPitchOutsideClick() => PreviewMouseDown -= MainWindow_PreviewMouseDownForSpeedPitch;
+
+    private void CloseSpeedPitchPopupImmediate()
+    {
+        if (!SpeedPitchPopup.IsOpen && !_isClosingSpeedPitchPopup) return;
+        _isClosingSpeedPitchPopup = false;
+        SpeedPitchPopupCard.BeginAnimation(UIElement.OpacityProperty, null);
+        SpeedPitchPopupCard.Opacity = 1;
+        SpeedPitchPopupTransform.BeginAnimation(TranslateTransform.YProperty, null);
+        SpeedPitchPopupTransform.Y = 8;
+        DetachSpeedPitchOutsideClick();
+        SpeedPitchPopup.IsOpen = false;
+    }
+
+    private void SpeedPitchButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel == null || sender is not FrameworkElement anchor) return;
+        if (ReferenceEquals(anchor, _suppressContextMenuReopen))
+        {
+            _suppressContextMenuReopen = null;
+            return;
+        }
+        _suppressContextMenuReopen = null; // different/stale trigger: never block its first click
+        if (_isClosingSpeedPitchPopup) return;
+        if (SpeedPitchPopup.IsOpen)
+        {
+            BeginCloseSpeedPitchPopup();
+            return;
+        }
+        if ((DateTime.UtcNow - _speedPitchPopupLastClosedUtc).TotalMilliseconds < 180) return;
+        SpeedPitchPopup.PlacementTarget = anchor;
+        RefreshSpeedPresetButtons();
+        RefreshSpeedLinkUI();
+        UpdateSpeedPitchTriggerLabels();
+        PreviewMouseDown -= MainWindow_PreviewMouseDownForSpeedPitch;
+        PreviewMouseDown += MainWindow_PreviewMouseDownForSpeedPitch;
+        SpeedPitchPopup.IsOpen = true;
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var duration = TimeSpan.FromMilliseconds(180);
+        SpeedPitchPopupCard.BeginAnimation(UIElement.OpacityProperty,
+            new DoubleAnimation(0, 1, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+        SpeedPitchPopupTransform.BeginAnimation(TranslateTransform.YProperty,
+            new DoubleAnimation(8, 0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void BeginCloseSpeedPitchPopup()
+    {
+        if (!SpeedPitchPopup.IsOpen || _isClosingSpeedPitchPopup) return;
+        _isClosingSpeedPitchPopup = true;
+        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+        var duration = TimeSpan.FromMilliseconds(140);
+        var fade = new DoubleAnimation(1, 0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd };
+        fade.Completed += (_, _) =>
+        {
+            DetachSpeedPitchOutsideClick();
+            SpeedPitchPopup.IsOpen = false;
+            _isClosingSpeedPitchPopup = false;
+            SpeedPitchPopupCard.BeginAnimation(UIElement.OpacityProperty, null);
+            SpeedPitchPopupCard.Opacity = 1;
+            SpeedPitchPopupTransform.BeginAnimation(TranslateTransform.YProperty, null);
+            SpeedPitchPopupTransform.Y = 8;
+        };
+        SpeedPitchPopupCard.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+        SpeedPitchPopupTransform.BeginAnimation(TranslateTransform.YProperty,
+            new DoubleAnimation(0, 8, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void SpeedPitchClose_Click(object sender, RoutedEventArgs e) => BeginCloseSpeedPitchPopup();
+
+    private void SpeedPitchCard_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            BeginCloseSpeedPitchPopup();
+        }
+    }
+
+    private void SpeedLinkToggle_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (ViewModel == null) return;
+        ViewModel.LinkSpeedPitch = !ViewModel.LinkSpeedPitch;
+        RefreshSpeedLinkUI();
+    }
+
+    private void RefreshSpeedLinkUI()
+    {
+        if (ViewModel == null) return;
+        bool linked = ViewModel.LinkSpeedPitch;
+        var accent = new SolidColorBrush(Color.FromArgb(0xFF, 0x4C, 0xC2, 0xFF));
+        var muted = new SolidColorBrush(Color.FromArgb(0xFF, 0xB0, 0xB3, 0xBC));
+        SpeedLinkIcon.Fill = linked ? accent : muted;
+        SpeedLinkLabel.Foreground = linked ? accent : muted;
+        SpeedLinkPill.Background = linked ? accent : new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF));
+        SpeedLinkKnob.HorizontalAlignment = linked ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        SpeedLinkKnob.Margin = linked ? new Thickness(0, 0, 3, 0) : new Thickness(3, 0, 0, 0);
+    }
+
+    private void RefreshSpeedPresetButtons()
+    {
+        if (ViewModel == null) return;
+        var presets = new (Border Chip, double Multiplier)[]
+        {
+            (SpPreset05, 0.5), (SpPreset075, 0.75), (SpPreset10, 1.0),
+            (SpPreset125, 1.25), (SpPreset15, 1.5), (SpPreset20, 2.0),
+        };
+        foreach (var (chip, multiplier) in presets)
+        {
+            bool selected = Math.Abs(ViewModel.Speed - multiplier) < 0.005;
+            chip.Background = new SolidColorBrush(selected
+                ? Color.FromArgb(0x33, 0x4F, 0x8E, 0xF7)
+                : Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+            chip.BorderBrush = new SolidColorBrush(selected
+                ? Color.FromArgb(0xFF, 0x4F, 0x8E, 0xF7)
+                : Color.FromArgb(0x2A, 0xFF, 0xFF, 0xFF));
+            if (chip.Child is TextBlock text)
+                text.Foreground = new SolidColorBrush(selected
+                    ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF)
+                    : Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF));
+        }
+    }
+
+    private void UpdateSpeedPitchTriggerLabels()
+    {
+        if (ViewModel == null) return;
+        var accent = new SolidColorBrush(Color.FromArgb(0xFF, 0x4C, 0xC2, 0xFF));
+        bool active = ViewModel.IsSpeedPitchModified;
+        string label = ViewModel.SpeedButtonLabel;
+        foreach (var (text, foreground) in new (TextBlock Text, Brush Foreground)[]
+        {
+            (MiniSpeedPitchLabel, active ? accent : new SolidColorBrush(Color.FromArgb(0xC0, 0xFF, 0xFF, 0xFF))),
+            (FpSpeedPitchLabel, active ? accent : Brushes.White),
+        })
+        {
+            text.Text = label;
+            text.Foreground = foreground;
+            text.FontSize = label.Length > 3 ? 12 : 13;
+        }
+    }
 
     private void SpeedPreset_Click(object sender, MouseButtonEventArgs e)
     {
@@ -5876,6 +9490,30 @@ InitializeComponent();
     private bool _seekScrubActive;
     private bool _seekScrubPaused;
     private Point _seekScrubStart;
+
+    private void MiniPlayerLayout_SizeChanged(object sender, SizeChangedEventArgs e)
+        => UpdateMiniPlayerSeekBarWidth();
+
+    private void MiniPlayerLayout_Loaded(object sender, RoutedEventArgs e)
+        => UpdateMiniPlayerSeekBarWidth();
+
+    private void UpdateMiniPlayerSeekBarWidth()
+    {
+        if (_sidebarAnimInProgress || !MiniPlayerLayoutGrid.IsLoaded || MiniPlayerLayoutGrid.ActualWidth <= 0) return;
+
+        Point centerPoint = MiniPlayerTransportControls.TranslatePoint(
+            new Point(MiniPlayerTransportControls.ActualWidth / 2, MiniPlayerTransportControls.ActualHeight / 2),
+            MiniPlayerLayoutGrid);
+        Point leftEdge = MiniPlayerTrackInfoPanel.TranslatePoint(
+            new Point(MiniPlayerTrackInfoPanel.ActualWidth, MiniPlayerTrackInfoPanel.ActualHeight / 2), MiniPlayerLayoutGrid);
+        Point rightEdge = MiniPlayerUtilityPanel.TranslatePoint(
+            new Point(0, MiniPlayerUtilityPanel.ActualHeight / 2), MiniPlayerLayoutGrid);
+
+        const double wallClearance = 24;
+        double halfSpan = Math.Max(80, Math.Min(centerPoint.X - leftEdge.X, rightEdge.X - centerPoint.X) - wallClearance);
+        MiniPlayerSeekBarGrid.Width = Math.Clamp(halfSpan * 2, 160, 1200);
+        MiniPlayerSeekBarGrid.Margin = new Thickness(0, 0, 0, 10);
+    }
 
     private void SeekSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -6035,28 +9673,22 @@ InitializeComponent();
 
             if (ViewModel != null)
             {
+                // ESC is the only non-☰ gesture that closes the drawer. The
+                // Back button must never consume a press merely to close it:
+                // GoBack() no longer touches IsDrawerOpen, so handle ESC here.
+                if (ViewModel.IsDrawerOpen)
+                {
+                    // Guard BEFORE mutating: a rapid Esc during an in-flight
+                    // toggle is silently ignored (Esc still consumed).
+                    if (ViewModel.TryBeginSidebarToggle())
+                        ViewModel.IsDrawerOpen = false;
+                    e.Handled = true;
+                    return;
+                }
                 ViewModel.GoBackCommand.Execute(null);
                 e.Handled = true;
             }
         }
-    }
-
-private void WindowMinimize_Click(object sender, RoutedEventArgs e)
-    {
-        SystemCommands.MinimizeWindow(this);
-    }
-
-    private void WindowMaximize_Click(object sender, RoutedEventArgs e)
-    {
-        if (WindowState == WindowState.Maximized)
-            SystemCommands.RestoreWindow(this);
-        else
-            SystemCommands.MaximizeWindow(this);
-    }
-
-    private void WindowClose_Click(object sender, RoutedEventArgs e)
-    {
-        SystemCommands.CloseWindow(this);
     }
 
     protected override void OnStateChanged(EventArgs e)
@@ -6077,11 +9709,6 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
         }
     }
 
-    private void DrawerBackdrop_Click(object sender, MouseButtonEventArgs e)
-    {
-        if (ViewModel != null) ViewModel.IsDrawerOpen = false;
-    }
-
     private void DrawerHome_Click(object sender, RoutedEventArgs e) => ViewModel?.NavigateCommand.Execute("home");
 
     private void LyricLine_Click(object sender, MouseButtonEventArgs e)
@@ -6094,9 +9721,11 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
     {
         var p = GetPlaylistFromMenuItem(sender);
         if (p == null || ViewModel == null) return;
+        RefreshPlaylistNameValidationSnapshot();
         ViewModel.RenamingPlaylist = p;
         ViewModel.RenamePlaylistName = p.Name;
         ViewModel.ShowRenamePlaylistOverlay = true;
+        UpdateRenamePlaylistNameValidation();
         Dispatcher.BeginInvoke(() =>
         {
             RenamePlaylistNameBox?.SelectAll();
@@ -6120,21 +9749,498 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     private static PlaylistViewModel? GetPlaylistFromMenuItem(object sender)
     {
-        if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { DataContext: PlaylistViewModel vm } } })
-            return vm;
-        return null;
+        return GetContextMenuDataContext<PlaylistViewModel>(sender);
     }
 
-    private void PlaylistSelect_Click(object sender, MouseButtonEventArgs e)
+    private PlaylistViewModel? _addToPlaylistSelected;
+    private bool _returnToAddToPlaylistAfterCreate;
+    private bool _addToPlaylistCreateConfirmed;
+    private PlaylistViewModel? _addToPlaylistPreCreateSelection;
+    private int _addToPlaylistKnownCount;
+
+    private void RestoreAddToPlaylistAfterCreate()
     {
-        if (sender is FrameworkElement { DataContext: PlaylistViewModel dataContext })
-            ViewModel?.SelectPlaylistForAddCommand.Execute(dataContext);
+        if (ViewModel == null) return;
+        bool confirmed = _addToPlaylistCreateConfirmed;
+        var previous = _addToPlaylistPreCreateSelection;
+        _addToPlaylistCreateConfirmed = false;
+        _addToPlaylistPreCreateSelection = null;
+        ShowAddToPlaylistModal();
+        if (confirmed)
+        {
+            var newest = ViewModel.Playlists.OrderByDescending(p => p.Id).FirstOrDefault();
+            if (newest != null)
+            {
+                _addToPlaylistSelected = newest;
+                BuildAddToPlaylistRows();
+                UpdateAddToPlaylistSelector();
+            }
+        }
+        else if (previous != null && ViewModel.Playlists.Contains(previous))
+        {
+            _addToPlaylistSelected = previous;
+            BuildAddToPlaylistRows();
+            UpdateAddToPlaylistSelector();
+        }
     }
 
-    private void LrcFile_Click(object sender, MouseButtonEventArgs e)
+    private void ShowAddToPlaylistModal()
     {
-        if (sender is FrameworkElement { DataContext: string dataContext })
-            ViewModel?.BindLyricFileCommand.Execute(dataContext);
+        if (ViewModel == null) return;
+        CancelPlaylistPopupCloseAnimation();
+        _addToPlaylistSelected = ViewModel.Playlists.FirstOrDefault();
+        _addToPlaylistKnownCount = ViewModel.Playlists.Count;
+        AddToPlaylistSubtitle.Text = ViewModel.PendingTracksToAdd is { Count: > 0 } pending
+            ? $"{pending.Count} {(pending.Count == 1 ? "song" : "songs")}"
+            : (ViewModel.BottomSheetTrack ?? ViewModel.CurrentTrack)?.Title ?? string.Empty;
+        BuildAddToPlaylistRows();
+        UpdateAddToPlaylistSelector();
+        AddToPlaylistOverlay.Visibility = Visibility.Visible;
+        AddToPlaylistAddButton.IsEnabled = _addToPlaylistSelected != null;
+        var card = AddToPlaylistCard;
+        card.RenderTransformOrigin = new Point(0.5, 0.5);
+        var scale = new ScaleTransform(0.96, 0.96);
+        card.RenderTransform = scale;
+        card.BeginAnimation(UIElement.OpacityProperty, null);
+        card.Opacity = 0;
+        var duration = TimeSpan.FromMilliseconds(180);
+        var fade = MotionTokens.SplineAnimation(0.0, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+        fade.Completed += (_, _) =>
+        {
+            card.BeginAnimation(UIElement.OpacityProperty, null);
+            card.Opacity = 1;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = 1;
+            scale.ScaleY = 1;
+        };
+        card.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, MotionTokens.SplineAnimation(0.96, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y), HandoffBehavior.SnapshotAndReplace);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, MotionTokens.SplineAnimation(0.96, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y), HandoffBehavior.SnapshotAndReplace);
+        Dispatcher.BeginInvoke(() => AddToPlaylistOverlay.Focus());
+    }
+
+    private void HideAddToPlaylistModal()
+    {
+        CancelPlaylistPopupCloseAnimation();
+        AddToPlaylistOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void AddToPlaylistPlaylistsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        if (AddToPlaylistOverlay.Visibility != Visibility.Visible) return;
+        bool grew = ViewModel != null && ViewModel.Playlists.Count > _addToPlaylistKnownCount;
+        BuildAddToPlaylistRows();
+        if (grew && ViewModel != null)
+        {
+            var newest = ViewModel.Playlists.OrderByDescending(p => p.Id).FirstOrDefault();
+            if (newest != null) SelectAddToPlaylistPlaylist(newest);
+        }
+        else if (_addToPlaylistSelected == null || ViewModel == null || !ViewModel.Playlists.Contains(_addToPlaylistSelected))
+        {
+            _addToPlaylistSelected = ViewModel?.Playlists.FirstOrDefault();
+            UpdateAddToPlaylistSelector();
+        }
+        _addToPlaylistKnownCount = ViewModel?.Playlists.Count ?? 0;
+    }
+
+    private void UpdateAddToPlaylistSelector()
+    {
+        var selected = _addToPlaylistSelected;
+        AddToPlaylistSelectedName.Text = selected?.Name ?? "Create a playlist...";
+        AddToPlaylistSelectedName.Foreground = selected != null
+            ? Brushes.White
+            : new SolidColorBrush(Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF));
+        AddToPlaylistSelectedCount.Text = selected != null ? (selected.TrackCount == 1 ? "1 song" : $"{selected.TrackCount} songs") : string.Empty;
+        AddToPlaylistSelectedCountPill.Visibility = selected != null ? Visibility.Visible : Visibility.Collapsed;
+        AddToPlaylistAddButton.IsEnabled = selected != null;
+    }
+
+    private void SelectAddToPlaylistPlaylist(PlaylistViewModel playlist)
+    {
+        _addToPlaylistSelected = playlist;
+        BeginClosePlaylistPopup();
+        BuildAddToPlaylistRows();
+        UpdateAddToPlaylistSelector();
+    }
+
+    private Border CreateAddToPlaylistBadge(double size)
+    {
+        var badge = new Border
+        {
+            Width = size,
+            Height = size,
+            CornerRadius = new CornerRadius(size / 4),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromArgb(0xFF, 0x4A, 0x7B, 0xF7), 0),
+                    new GradientStop(Color.FromArgb(0xFF, 0x6C, 0x47, 0xE8), 1)
+                }
+            }
+        };
+        badge.Child = new System.Windows.Shapes.Path
+        {
+            Data = (Geometry)FindResource("Icon.Playlist"),
+            Fill = Brushes.White,
+            Stretch = Stretch.Uniform,
+            Width = size * 0.54,
+            Height = size * 0.54,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        return badge;
+    }
+
+    private void BuildAddToPlaylistRows()
+    {
+        AddToPlaylistRows.Children.Clear();
+        if (ViewModel == null) return;
+        foreach (var playlist in ViewModel.Playlists)
+        {
+            var isSelected = ReferenceEquals(playlist, _addToPlaylistSelected);
+            var grid = new Grid { Margin = new Thickness(4, 0, 4, 0) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.Children.Add(CreateAddToPlaylistBadge(32));
+            var name = new TextBlock
+            {
+                Text = playlist.Name,
+                FontSize = 13.5,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 8, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(name, 1);
+            grid.Children.Add(name);
+            var count = new TextBlock
+            {
+                Text = playlist.TrackCount == 1 ? "1 song" : $"{playlist.TrackCount} songs",
+                FontSize = 11.5,
+                Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0xB0, 0xBC, 0xD0)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            Grid.SetColumn(count, 2);
+            grid.Children.Add(count);
+            var check = new System.Windows.Shapes.Path
+            {
+                Data = (Geometry)FindResource("Icon.Check"),
+                Fill = new SolidColorBrush(Color.FromArgb(0xFF, 0x7B, 0x8F, 0xF7)),
+                Stretch = Stretch.Uniform,
+                Width = 14,
+                Height = 14,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = isSelected ? Visibility.Visible : Visibility.Collapsed
+            };
+            Grid.SetColumn(check, 3);
+            grid.Children.Add(check);
+            var row = new Border
+            {
+                Height = 46,
+                CornerRadius = new CornerRadius(8),
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                Child = grid
+            };
+            var captured = playlist;
+            row.MouseLeftButtonUp += (_, _) => SelectAddToPlaylistPlaylist(captured);
+            row.MouseEnter += (_, _) => row.Background = new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
+            row.MouseLeave += (_, _) => row.Background = Brushes.Transparent;
+            AddToPlaylistRows.Children.Add(row);
+        }
+
+        AddToPlaylistRows.Children.Add(new Border
+        {
+            Height = 1,
+            Background = new SolidColorBrush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF)),
+            Margin = new Thickness(10, 4, 10, 6)
+        });
+
+        var newGrid = new Grid { Margin = new Thickness(4, 0, 4, 0) };
+        newGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
+        newGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var newBadge = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(0x24, 0x6C, 0x7C, 0xFF)),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M12,4 V20 M4,12 H20"),
+                Stroke = new SolidColorBrush(Color.FromArgb(0xFF, 0x8B, 0x9D, 0xFF)),
+                StrokeThickness = 1.8,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Stretch = Stretch.Uniform,
+                Width = 16,
+                Height = 16,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        newGrid.Children.Add(newBadge);
+        var newText = new TextBlock
+        {
+            Text = "New Playlist",
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x9A, 0xB0, 0xFF)),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 0, 0)
+        };
+        Grid.SetColumn(newText, 1);
+        newGrid.Children.Add(newText);
+        var newRow = new Border
+        {
+            Height = 46,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 7, 10, 7),
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+            Child = newGrid
+        };
+        newRow.MouseLeftButtonUp += (_, _) =>
+        {
+            // Clean modal handoff: hide AddToPlaylist (single backdrop),
+            // remember to return after create/cancel with selection state.
+            CancelPlaylistPopupCloseAnimation();
+            _addToPlaylistPreCreateSelection = _addToPlaylistSelected;
+            _addToPlaylistCreateConfirmed = false;
+            _returnToAddToPlaylistAfterCreate = true;
+            AddToPlaylistOverlay.Visibility = Visibility.Collapsed;
+            ShowNewPlaylistOverlay();
+        };
+        newRow.MouseEnter += (_, _) => newRow.Background = new SolidColorBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+        newRow.MouseLeave += (_, _) => newRow.Background = Brushes.Transparent;
+        AddToPlaylistRows.Children.Add(newRow);
+    }
+
+    private bool _isClosingPlaylistPopup;
+
+    private TransformGroup EnsurePlaylistPopupTransform()
+    {
+        var card = AddToPlaylistPopupCard;
+        if (card.RenderTransform is TransformGroup existing) return existing;
+        var group = new TransformGroup();
+        group.Children.Add(new ScaleTransform(1, 1));
+        group.Children.Add(new TranslateTransform(0, 0));
+        card.RenderTransform = group;
+        return group;
+    }
+
+    private void AnimatePlaylistChevron(double targetAngle)
+    {
+        try
+        {
+            var anim = MotionTokens.SplineAnimation(AddToPlaylistChevronRotate.Angle, targetAngle, TimeSpan.FromMilliseconds(130), DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            Timeline.SetDesiredFrameRate(anim, 120);
+            AddToPlaylistChevronRotate.BeginAnimation(RotateTransform.AngleProperty, anim, HandoffBehavior.SnapshotAndReplace);
+        }
+        catch { }
+    }
+
+    private void PlayPlaylistPopupOpenAnimation()
+    {
+        try
+        {
+            var group = EnsurePlaylistPopupTransform();
+            var scale = (ScaleTransform)group.Children[0];
+            var translate = (TranslateTransform)group.Children[1];
+            var card = AddToPlaylistPopupCard;
+            card.BeginAnimation(UIElement.OpacityProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            translate.BeginAnimation(TranslateTransform.YProperty, null);
+            card.Opacity = 0;
+            scale.ScaleY = 0.96;
+            translate.Y = -6;
+            var duration = TimeSpan.FromMilliseconds(130);
+            var fade = MotionTokens.SplineAnimation(0.0, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            var slide = MotionTokens.SplineAnimation(-6, 0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            var grow = MotionTokens.SplineAnimation(0.96, 1.0, duration, DetailCurveP1X, DetailCurveP1Y, DetailCurveP2X, DetailCurveP2Y);
+            Timeline.SetDesiredFrameRate(fade, 120);
+            Timeline.SetDesiredFrameRate(slide, 120);
+            Timeline.SetDesiredFrameRate(grow, 120);
+            fade.Completed += (_, _) =>
+            {
+                card.BeginAnimation(UIElement.OpacityProperty, null);
+                card.Opacity = 1;
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                scale.ScaleY = 1;
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.Y = 0;
+            };
+            card.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+            translate.BeginAnimation(TranslateTransform.YProperty, slide, HandoffBehavior.SnapshotAndReplace);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, grow, HandoffBehavior.SnapshotAndReplace);
+            AnimatePlaylistChevron(90);
+        }
+        catch { }
+    }
+
+    // Reverse of the open animation (130ms EaseIn): fade/slide/scale out,
+    // chevron rotates back; IsOpen=false only in the completion callback.
+    private void BeginClosePlaylistPopup()
+    {
+        if (!AddToPlaylistPopup.IsOpen || _isClosingPlaylistPopup) return;
+        _isClosingPlaylistPopup = true;
+        try
+        {
+            var group = EnsurePlaylistPopupTransform();
+            var scale = (ScaleTransform)group.Children[0];
+            var translate = (TranslateTransform)group.Children[1];
+            var card = AddToPlaylistPopupCard;
+            var easeIn = new CubicEase { EasingMode = EasingMode.EaseIn };
+            var duration = TimeSpan.FromMilliseconds(130);
+            var fade = new DoubleAnimation(card.Opacity, 0.0, duration) { EasingFunction = easeIn };
+            var slide = new DoubleAnimation(translate.Y, -6, duration) { EasingFunction = easeIn };
+            var shrink = new DoubleAnimation(scale.ScaleY, 0.96, duration) { EasingFunction = easeIn };
+            Timeline.SetDesiredFrameRate(fade, 120);
+            fade.Completed += (_, _) =>
+            {
+                AddToPlaylistPopup.IsOpen = false;
+                _isClosingPlaylistPopup = false;
+                _addToPlaylistPopupLastClosedUtc = DateTime.UtcNow;
+                card.BeginAnimation(UIElement.OpacityProperty, null);
+                card.Opacity = 1;
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                scale.ScaleY = 1;
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.Y = 0;
+            };
+            card.BeginAnimation(UIElement.OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+            translate.BeginAnimation(TranslateTransform.YProperty, slide, HandoffBehavior.SnapshotAndReplace);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink, HandoffBehavior.SnapshotAndReplace);
+            AnimatePlaylistChevron(-90);
+        }
+        catch
+        {
+            AddToPlaylistPopup.IsOpen = false;
+            _isClosingPlaylistPopup = false;
+            _addToPlaylistPopupLastClosedUtc = DateTime.UtcNow;
+        }
+    }
+
+    private void CancelPlaylistPopupCloseAnimation()
+    {
+        if (!AddToPlaylistPopup.IsOpen && !_isClosingPlaylistPopup) return;
+        _isClosingPlaylistPopup = false;
+        try
+        {
+            var group = EnsurePlaylistPopupTransform();
+            var scale = (ScaleTransform)group.Children[0];
+            var translate = (TranslateTransform)group.Children[1];
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleY = 1;
+            translate.BeginAnimation(TranslateTransform.YProperty, null);
+            translate.Y = 0;
+            AddToPlaylistPopupCard.BeginAnimation(UIElement.OpacityProperty, null);
+            AddToPlaylistPopupCard.Opacity = 1;
+            AddToPlaylistChevronRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+            AddToPlaylistChevronRotate.Angle = -90;
+        }
+        catch { }
+        if (AddToPlaylistPopup.IsOpen) AddToPlaylistPopup.IsOpen = false;
+        _addToPlaylistPopupLastClosedUtc = DateTime.UtcNow;
+    }
+
+    private DateTime _addToPlaylistPopupLastClosedUtc = DateTime.MinValue;
+
+    private void AddToPlaylistPopup_Closed(object? sender, EventArgs e)
+    {
+        _addToPlaylistPopupLastClosedUtc = DateTime.UtcNow;
+        NoteMenuClosedOnAnchor(AddToPlaylistSelector);
+    }
+
+    private void AddToPlaylistSelector_Click(object sender, RoutedEventArgs e)
+    {
+        if (ReferenceEquals(sender, _suppressContextMenuReopen))
+        {
+            _suppressContextMenuReopen = null;
+            return;
+        }
+        _suppressContextMenuReopen = null; // different/stale trigger: never block its first click
+        if (_isClosingPlaylistPopup) return; // let the close finish cleanly
+        if (AddToPlaylistPopup.IsOpen)
+        {
+            BeginClosePlaylistPopup();
+            return;
+        }
+        // Same-click re-open suppression (outside-click close path).
+        if ((DateTime.UtcNow - _addToPlaylistPopupLastClosedUtc).TotalMilliseconds < 180)
+            return;
+        BuildAddToPlaylistRows();
+        AddToPlaylistPopup.IsOpen = true;
+        PlayPlaylistPopupOpenAnimation();
+    }
+
+    private void AddToPlaylistConfirm_Click(object sender, RoutedEventArgs e)
+    {
+        if (_addToPlaylistSelected == null) return;
+        var selected = _addToPlaylistSelected;
+        HideAddToPlaylistModal();
+        ViewModel?.SelectPlaylistForAddCommand.Execute(selected);
+    }
+
+    private void AddToPlaylistCancel_Click(object sender, RoutedEventArgs e) => CancelAddToPlaylistModal();
+
+    private void AddToPlaylistBackdrop_Click(object sender, MouseButtonEventArgs e) => CancelAddToPlaylistModal();
+
+    private void AddToPlaylistOverlay_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            if (AddToPlaylistPopup.IsOpen)
+                BeginClosePlaylistPopup();
+            else
+                CancelAddToPlaylistModal();
+        }
+        else if (e.Key == Key.Enter && !AddToPlaylistPopup.IsOpen && AddToPlaylistAddButton.IsEnabled)
+        {
+            e.Handled = true;
+            AddToPlaylistConfirm_Click(sender, e);
+        }
+    }
+
+    private void CancelAddToPlaylistModal()
+    {
+        HideAddToPlaylistModal();
+        ViewModel?.CancelAddToPlaylist();
+    }
+
+    private void AddToPlaylistButton_MouseEnter(object sender, MouseEventArgs e) => AnimateAddToPlaylistButtonScale(sender as Button, 1.03);
+
+    private void AddToPlaylistButton_MouseLeave(object sender, MouseEventArgs e) => AnimateAddToPlaylistButtonScale(sender as Button, 1.0);
+
+    private static void AnimateAddToPlaylistButtonScale(Button? button, double scale)
+    {
+        if (button == null) return;
+        if (button.RenderTransform is not ScaleTransform transform)
+        {
+            transform = new ScaleTransform(1, 1);
+            button.RenderTransform = transform;
+            button.RenderTransformOrigin = new Point(0.5, 0.5);
+        }
+        var duration = TimeSpan.FromMilliseconds(200);
+        var animX = MotionTokens.SplineAnimation(transform.ScaleX, scale, duration, 0.22, 1.0, 0.36, 1.0);
+        var animY = MotionTokens.SplineAnimation(transform.ScaleY, scale, duration, 0.22, 1.0, 0.36, 1.0);
+        if (Math.Abs(scale - 1.0) < 0.001)
+        {
+            animX.Completed += (_, _) => SnapScaleToIdentity(transform);
+            animY.Completed += (_, _) => SnapScaleToIdentity(transform);
+        }
+        transform.BeginAnimation(ScaleTransform.ScaleXProperty, animX, HandoffBehavior.SnapshotAndReplace);
+        transform.BeginAnimation(ScaleTransform.ScaleYProperty, animY, HandoffBehavior.SnapshotAndReplace);
     }
 
     private void ThemePreset_Click(object sender, MouseButtonEventArgs e)
@@ -6177,47 +10283,51 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
     // â”€â”€â”€ More options popup (â‹® button) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private void MoreOptionsBtn_Click(object sender, RoutedEventArgs e)
     {
-        MoreOptionsPanel.BeginAnimation(OpacityProperty, null);
-        MoreOptionsPanel.Opacity = 1;
-        MoreOptionsTranslate.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, null);
-        MoreOptionsTranslate.Y = 300;
-        MoreOptionsPanel.Visibility = Visibility.Visible;
-        var anim = new System.Windows.Media.Animation.DoubleAnimation(0, TimeSpan.FromMilliseconds(280))
-        { EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut } };
-        MoreOptionsTranslate.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, anim);
+        if (_suppressNextClickFromMenuDismiss)
+        {
+            _suppressNextClickFromMenuDismiss = false;
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
+        if (IsDismissClickOnSameButton(sender as ButtonBase))
+        {
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
+        var track = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
+        if (track != null)
+        {
+            if (sender is ButtonBase b) _lastMenuTriggerButton = b;
+            ShowTrackContextMenu(track, sender as FrameworkElement, nowPlaying: true);
+        }
     }
 
     private void TrackMenu_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { DataContext: MusicTrack dataContext })
-            ViewModel!.MoreOptionsContextTrack = dataContext;
-        MoreOptionsBtn_Click(sender, e);
-    }
-
-    private void CloseMoreOptionsPopup()
-    {
-        if (MoreOptionsPanel.Visibility != Visibility.Visible) return;
-        var closeTranslate = new System.Windows.Media.Animation.DoubleAnimation(0, 300, TimeSpan.FromMilliseconds(220))
-        { EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseIn } };
-        closeTranslate.Completed += (_, _) =>
+        if (_suppressNextClickFromMenuDismiss)
         {
-            MoreOptionsPanel.BeginAnimation(OpacityProperty, null);
-            MoreOptionsPanel.Opacity = 1;
-            MoreOptionsTranslate.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, null);
-            MoreOptionsTranslate.Y = 300;
-            MoreOptionsPanel.Visibility = Visibility.Collapsed;
-        };
-        MoreOptionsTranslate.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, closeTranslate);
-    }
-
-    private void MoreOptionsBackdrop_Click(object sender, MouseButtonEventArgs e)
-    {
-        CloseMoreOptionsPopup();
+            _suppressNextClickFromMenuDismiss = false;
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
+        if (IsDismissClickOnSameButton(sender as ButtonBase))
+        {
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
+        if (sender is FrameworkElement { DataContext: MusicTrack dataContext })
+        {
+            if (sender is ButtonBase b) _lastMenuTriggerButton = b;
+            ShowTrackContextMenu(dataContext, (FrameworkElement)sender, nowPlaying: false);
+        }
     }
 
     private void MoreOptionShare_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (t == null) return;
         var data = new DataObject(DataFormats.UnicodeText, $"{t.Title} - {t.Artist}");
@@ -6227,7 +10337,6 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     private void MoreOptionInfo_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (t == null) return;
         MessageBox.Show($"Title: {t.Title}\nArtist: {t.Artist}\nAlbum: {t.Album}\nDuration: {t.Duration:mm\\:ss}\nPath: {t.FilePath}", "Track Info");
@@ -6235,14 +10344,12 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     private void MoreOptionFavorite_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         ViewModel?.ToggleFavoriteForTrack(t);
     }
 
     private void MoreOptionPlayNext_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (t == null) return;
         MessageBox.Show("Play next: coming soon.", "Play Next");
@@ -6253,36 +10360,33 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (ViewModel != null && t != null)
             ViewModel.BottomSheetTrack = t;
-        CloseMoreOptionsPopup();
         ViewModel?.OpenPlaylistSelectCommand.Execute(null);
     }
 
     private void MoreOptionEnqueue_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         ViewModel?.ShowQueuePanelCommand.Execute(null);
     }
 
     private void MoreOptionRingtone_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         MessageBox.Show("Ringtone cutter coming soon.", "Ringtone");
     }
 
     private void MoreOptionTrim_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         MessageBox.Show("Audio trim coming soon.", "Trim");
     }
 
     private void MoreOptionArtwork_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
+        var track = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
+        if (track is null) return;
+        MessageBox.Show("Artwork editing coming soon.", "Artwork");
     }
 
     private void MoreOptionDelete_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (t == null) return;
         var result = MessageBox.Show($"Delete \"{t.Title}\"?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Warning);
@@ -6294,35 +10398,243 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     private void MoreOptionArtist_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (t == null) return;
         var artist = t.Artist;
         LogHelper.LogInfo($"MoreOptionArtist: artist='{artist}' ctxTrackSet={ViewModel?.MoreOptionsContextTrack?.Title ?? "(null)"} showFp={ViewModel?.ShowFullPlayer}");
+        // Pre-decode full-res artist image NOW, while FullPlayer slides down,
+        // instead of after the detail page appears. Deduped/cached by the
+        // coordinator; the detail binding then hits cache or the in-flight load.
+        _ = MusicPlayer.ImageLoading.ImageLoadingCoordinator.Instance?.LoadArtistImageAsync(
+            artist, true, MusicPlayer.ImageLoading.ImagePriority.Playback);
+        _pendingFullPlayerDetailEntrance = true;
         _pendingNavAction = () => ViewModel?.NavigateToArtist(artist);
         ViewModel!.ShowFullPlayer = false;
     }
 
     private void MoreOptionAlbum_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         var t = ViewModel?.MoreOptionsContextTrack ?? ViewModel?.CurrentTrack;
         if (t == null) return;
         var album = t.Album;
         var artist = t.Artist;
-        _pendingNavAction = () => ViewModel?.NavigateToAlbum(album, artist, t);
+        // Plain (non-hero) navigation like WinUI: do not publish the current
+        // track as provisional art — it flashes its own cover, then swaps to
+        // the album's canonical cover when the async load lands. Null shows
+        // the neutral placeholder until the canonical cover arrives once.
+        // Pre-decode the current track's small cover now (warms decoder/cache
+        // while FullPlayer slides down); canonical cover still loads on navigate.
+        _ = MusicPlayer.ImageLoading.ImageLoadingCoordinator.Instance?.LoadAlbumArtAsync(
+            t, t.FilePath, MusicPlayer.ImageLoading.ImageQuality.Small, MusicPlayer.ImageLoading.ImagePriority.Visible);
+        _pendingFullPlayerDetailEntrance = true;
+        _pendingNavAction = () => ViewModel?.NavigateToAlbum(album, artist, null);
         ViewModel!.ShowFullPlayer = false;
     }
 
     private Action? _pendingNavAction;
     private bool _closeFullPlayerFadeOnly;
 
+    internal void ShowTrackContextMenu(MusicTrack track, FrameworkElement? anchor, bool nowPlaying)
+    {
+        if (ViewModel == null) return;
+        if (_suppressNextClickFromMenuDismiss)
+        {
+            _suppressNextClickFromMenuDismiss = false;
+            _lastMenuTriggerButton = null;
+            return;
+        }
+        // Toggle fix: clicking the anchor while its menu is open closes the
+        // menu on MouseDown, then fires Click with IsOpen already false.
+        // Suppress the re-open when (a) PreviewMouseDown saw this anchor's
+        // menu open (flag, consumed here regardless of hold duration), or
+        // (b) the same anchor's menu closed <180ms ago.
+        if (IsDismissClickOnSameButton(anchor as ButtonBase))
+        {
+            _lastMenuTriggerButton = null;
+            return;
+        }
+        if (WasDismissClickOnAnchor(anchor)) return; // Win32 cursor still inside this button: dismiss click, never re-open
+        if (anchor != null && ReferenceEquals(anchor, _suppressContextMenuReopen))
+        {
+            _suppressContextMenuReopen = null;
+            return;
+        }
+        _suppressContextMenuReopen = null; // different/stale trigger: never block its first click
+        if (anchor != null
+            && ReferenceEquals(anchor, _lastClosedContextMenuTarget)
+            && (DateTime.UtcNow - _lastClosedContextMenuUtc).TotalMilliseconds < 180)
+            return;
+        ViewModel.BottomSheetTrack = track;
+        ViewModel.MoreOptionsContextTrack = track;
+        if (anchor is ButtonBase triggerButton) _lastMenuTriggerButton = triggerButton;
+        PopulateTrackActionFlyout(track, nowPlaying);
+        ShowActionFlyout(anchor, anchor != null
+            ? (nowPlaying ? PlacementMode.Top : PlacementMode.Bottom)
+            : PlacementMode.MousePoint);
+    }
+
+    /// <summary>Folder menu for unified explorer rows (⋮ button / right-click).</summary>
+    internal void ShowFolderRowMenu(MusicPlayer.Models.FolderItem folder, FrameworkElement? anchor)
+    {
+        if (ViewModel == null) return;
+        if (_suppressNextClickFromMenuDismiss)
+        {
+            _suppressNextClickFromMenuDismiss = false;
+            _lastMenuTriggerButton = null;
+            return;
+        }
+        if (IsDismissClickOnSameButton(anchor as ButtonBase))
+        {
+            _lastMenuTriggerButton = null;
+            return;
+        }
+        if (WasDismissClickOnAnchor(anchor)) return;
+        if (anchor != null && ReferenceEquals(anchor, _suppressContextMenuReopen))
+        {
+            _suppressContextMenuReopen = null;
+            return;
+        }
+        _suppressContextMenuReopen = null;
+        if (anchor != null
+            && ReferenceEquals(anchor, _lastClosedContextMenuTarget)
+            && (DateTime.UtcNow - _lastClosedContextMenuUtc).TotalMilliseconds < 180)
+            return;
+
+        ActionFlyoutItemsHost.Children.Clear();
+        ActionFlyoutItemsHost.Children.Add(ActionFlyoutItem("Open", "Icon.Folder", () => ViewModel.NavigateToFolder(folder.Path)));
+        if (folder.IsManaged)
+        {
+            ActionFlyoutSeparator();
+            ActionFlyoutItemsHost.Children.Add(ActionFlyoutItem("Remove Folder", "Icon.Folder", () => ViewModel.RemoveManagedFolderCommand.Execute(folder), danger: true));
+        }
+        if (anchor is ButtonBase triggerButton) _lastMenuTriggerButton = triggerButton;
+        ShowActionFlyout(anchor, anchor != null ? PlacementMode.Bottom : PlacementMode.MousePoint);
+    }
+
+    internal void ShowTrackContextMenuAtMouse(MusicTrack track)
+    {
+        if (ViewModel == null) return;
+        ViewModel.BottomSheetTrack = track;
+        ViewModel.MoreOptionsContextTrack = track;
+        PopulateTrackActionFlyout(track, nowPlaying: false);
+        ShowActionFlyout(this, PlacementMode.MousePoint);
+    }
+
+    private void LibraryMoreButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel == null || sender is not FrameworkElement anchor) return;
+        // Toggle fix (same guard as track menus): a click that just closed
+        // this anchor's menu must not immediately re-open it.
+        if (_suppressNextClickFromMenuDismiss)
+        {
+            _suppressNextClickFromMenuDismiss = false;
+            _lastMenuTriggerButton = null;
+            e.Handled = true;
+            return;
+        }
+        if (IsDismissClickOnSameButton(anchor as ButtonBase))
+        {
+            _lastMenuTriggerButton = null;
+            return;
+        }
+        if (WasDismissClickOnAnchor(anchor)) return; // Win32 cursor still inside this button: dismiss click, never re-open
+        if (ReferenceEquals(anchor, _suppressContextMenuReopen))
+        {
+            _suppressContextMenuReopen = null;
+            return;
+        }
+        _suppressContextMenuReopen = null; // different/stale trigger: never block its first click
+        if (ReferenceEquals(anchor, _lastClosedContextMenuTarget)
+            && (DateTime.UtcNow - _lastClosedContextMenuUtc).TotalMilliseconds < 180)
+            return;
+        ActionFlyoutItemsHost.Children.Clear();
+        ActionFlyoutItemsHost.Children.Add(ActionFlyoutItem("Select", "Icon.Check", () => ViewModel.ToggleSelectModeCommand.Execute(null)));
+        ActionFlyoutItemsHost.Children.Add(ActionFlyoutItem("Sort by", "Icon.Sort", () => ViewModel.OpenSortMenuCommand.Execute(null)));
+        bool inFoldersSystem = ViewModel.CurrentView is "folders" or "folder_detail"
+            || (string.Equals(ViewModel.CurrentView, "songs", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(ViewModel.CurrentTab, "folders", StringComparison.OrdinalIgnoreCase));
+        if (inFoldersSystem)
+            ActionFlyoutItemsHost.Children.Add(ActionFlyoutItem("Hidden Files", "Icon.Hide", () => ViewModel.OpenHiddenFilesCommand.Execute(null)));
+        ActionFlyoutSeparator();
+        ActionFlyoutItemsHost.Children.Add(ActionFlyoutItem("Refresh metadata", "Icon.Refresh", () => ViewModel.RefreshMetadataCommand.Execute(null)));
+        if (anchor is ButtonBase triggerButton) _lastMenuTriggerButton = triggerButton;
+        ShowActionFlyout(anchor, PlacementMode.Bottom);
+    }
+
+    private void PopulateTrackActionFlyout(MusicTrack track, bool nowPlaying)
+    {
+        ActionFlyoutItemsHost.Children.Clear();
+
+        Button Item(string text, string iconKey, Action onClick, bool danger = false)
+            => ActionFlyoutItem(text, iconKey, onClick, danger);
+
+        void Sep() => ActionFlyoutSeparator();
+
+        if (track.IsHidden)
+        {
+            // Hidden items (Folders eye-on only): Restore is the ONLY action.
+            ActionFlyoutItemsHost.Children.Add(Item("Restore", "EyeOutlineGeometry", () => ViewModel?.UnhideTrackCommand.Execute(track)));
+            return;
+        }
+
+        if (!nowPlaying && string.Equals(ViewModel?.CurrentView, "playlist_detail", StringComparison.Ordinal))
+        {
+            // Dedicated Playlist Details menu: ONLY these 4 items. Both the
+            // ⋮ overflow (ShowTrackContextMenu) and right-click
+            // (ShowTrackContextMenuAtMouse, which TrackTableRow intercepts)
+            // funnel through here, so playlist rows can never leak the
+            // general library items. All other pages keep the full menu.
+            ActionFlyoutItemsHost.Children.Add(Item("Play", "Icon.Play", () => ViewModel?.PlayTrackCommand.Execute(track)));
+            ActionFlyoutItemsHost.Children.Add(Item("Play Next", "Icon.Next", () => ViewModel?.PlayNextCommand.Execute(track)));
+            ActionFlyoutItemsHost.Children.Add(Item("Add to Queue", "Icon.Queue", () => ViewModel?.AddToQueueCommand.Execute(track)));
+            Sep();
+            ActionFlyoutItemsHost.Children.Add(Item("Remove from Playlist", "Icon.Delete", () => ViewModel?.RemoveTrackFromPlaylistCommand.Execute(track), danger: true));
+            return;
+        }
+
+        if (!nowPlaying)
+        {
+            ActionFlyoutItemsHost.Children.Add(Item("Play next", "Icon.Next", () => BottomSheetPlayNext_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Add to queue", "Icon.Queue", () => BottomSheetEnqueue_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Add to playlist", "Icon.Plus", () => BottomSheetAddTo_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item(track.IsFavorite ? "Remove from favorites" : "Add to favorites",
+                track.IsFavorite ? "Icon.FavoriteFilled" : "Icon.Favorite",
+                () => ViewModel?.ToggleTrackFavoriteCommand.Execute(track)));
+            Sep();
+            ActionFlyoutItemsHost.Children.Add(Item("Details", "Icon.Info", () => ViewModel?.OpenTrackInfoCommand.Execute(track)));
+            ActionFlyoutItemsHost.Children.Add(Item("Edit artwork", "Icon.Artwork", () => BottomSheetArtwork_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Trim", "Icon.Trim", () => BottomSheetTrim_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Set as ringtone", "Icon.Ringtone", () => BottomSheetRingtone_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Share", "Icon.Share", () => BottomSheetShare_Click(track, new RoutedEventArgs())));
+            Sep();
+            ActionFlyoutItemsHost.Children.Add(Item("Hide", "EyeOffOutlineGeometry", () => MoreOptionHide_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Delete", "Icon.Delete", () => BottomSheetDelete_Click(track, new RoutedEventArgs()), danger: true));
+        }
+        else
+        {
+            ActionFlyoutItemsHost.Children.Add(Item("Add to playlist", "Icon.Plus", () => MoreOptionAddTo_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Go to artist", "Icon.Artist", () => MoreOptionArtist_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Go to album", "Icon.Album", () => MoreOptionAlbum_Click(track, new RoutedEventArgs())));
+            Sep();
+            ActionFlyoutItemsHost.Children.Add(Item("Sleep timer", "Icon.Timer", () => MoreOptionTimer_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Edit artwork", "Icon.Artwork", () => MoreOptionArtwork_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Set as ringtone", "Icon.Ringtone", () => MoreOptionRingtone_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Details", "Icon.Info", () => MoreOptionInfo_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Share", "Icon.Share", () => MoreOptionShare_Click(track, new RoutedEventArgs())));
+            Sep();
+            ActionFlyoutItemsHost.Children.Add(Item("Hide", "EyeOffOutlineGeometry", () => MoreOptionHide_Click(track, new RoutedEventArgs())));
+            ActionFlyoutItemsHost.Children.Add(Item("Delete", "Icon.Delete", () => MoreOptionDelete_Click(track, new RoutedEventArgs()), danger: true));
+        }
+    }
+
     private void BottomSheetArtist_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
         if (t == null) return;
         var artist = t.Artist;
-        ViewModel!.ShowTrackBottomSheet = false;
+        _ = MusicPlayer.ImageLoading.ImageLoadingCoordinator.Instance?.LoadArtistImageAsync(
+            artist, true, MusicPlayer.ImageLoading.ImagePriority.Playback);
+        _pendingFullPlayerDetailEntrance = true;
         Dispatcher.BeginInvoke(() => ViewModel?.NavigateToArtist(artist));
     }
 
@@ -6332,28 +10644,28 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
         if (t == null) return;
         var album = t.Album;
         var artist = t.Artist;
-        ViewModel!.ShowTrackBottomSheet = false;
-        Dispatcher.BeginInvoke(() => ViewModel?.NavigateToAlbum(album, artist, t));
+        // Non-hero navigation: no provisional track cover (see MoreOptionAlbum).
+        _ = MusicPlayer.ImageLoading.ImageLoadingCoordinator.Instance?.LoadAlbumArtAsync(
+            t, t.FilePath, MusicPlayer.ImageLoading.ImageQuality.Small, MusicPlayer.ImageLoading.ImagePriority.Visible);
+        _pendingFullPlayerDetailEntrance = true;
+        Dispatcher.BeginInvoke(() => ViewModel?.NavigateToAlbum(album, artist, null));
     }
 
     private void BottomSheetPlayNext_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
-        ViewModel!.ShowTrackBottomSheet = false;
         if (t == null) return;
         MessageBox.Show("Play next: coming soon.", "Play Next");
     }
 
     private void BottomSheetAddTo_Click(object sender, RoutedEventArgs e)
     {
-        ViewModel!.ShowTrackBottomSheet = false;
         ViewModel?.OpenPlaylistSelectCommand.Execute(null);
     }
 
     private void BottomSheetEnqueue_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
-        ViewModel!.ShowTrackBottomSheet = false;
         if (t == null) return;
         MessageBox.Show("Enqueue: coming soon.", "Enqueue");
     }
@@ -6361,7 +10673,6 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
     private void BottomSheetRingtone_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
-        ViewModel!.ShowTrackBottomSheet = false;
         if (t == null) return;
         MessageBox.Show("Ringtone cutter coming soon.", "Ringtone");
     }
@@ -6369,20 +10680,19 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
     private void BottomSheetTrim_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
-        ViewModel!.ShowTrackBottomSheet = false;
         if (t == null) return;
         MessageBox.Show("Audio trim coming soon.", "Trim");
     }
 
     private void BottomSheetArtwork_Click(object sender, RoutedEventArgs e)
     {
-        ViewModel!.ShowTrackBottomSheet = false;
+        if (ViewModel.BottomSheetTrack is null) return;
+        MessageBox.Show("Artwork editing coming soon.", "Artwork");
     }
 
     private void BottomSheetShare_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
-        ViewModel!.ShowTrackBottomSheet = false;
         if (t == null) return;
         var data = new DataObject(DataFormats.UnicodeText, $"{t.Title} - {t.Artist}");
         System.Windows.Clipboard.SetDataObject(data);
@@ -6392,7 +10702,6 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
     private void BottomSheetDelete_Click(object sender, RoutedEventArgs e)
     {
         var t = ViewModel?.BottomSheetTrack;
-        ViewModel!.ShowTrackBottomSheet = false;
         if (t == null) return;
         var result = MessageBox.Show($"Delete \"{t.Title}\"?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (result == MessageBoxResult.Yes)
@@ -6403,12 +10712,10 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     private void BottomSheetHide_Click(object sender, RoutedEventArgs e)
     {
-        ViewModel!.ShowTrackBottomSheet = false;
     }
 
     private void MoreOptionTimer_Click(object sender, RoutedEventArgs e)
     {
-        CloseMoreOptionsPopup();
         ViewModel?.CloseFullPlayerCommand.Execute(null);
         ViewModel?.OpenSleepTimerCommand.Execute(null);
     }
@@ -6426,6 +10733,536 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
             System.Windows.Input.Keyboard.ClearFocus();
             e.Handled = true;
         }
+    }
+
+    private void SleepTimerManual_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox tb && int.TryParse(tb.Text, out int mins) && mins >= 1 && mins <= 999)
+            ViewModel?.SetSleepTimerCommand.Execute("manual");
+    }
+
+    private void SleepTimerManualRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is Panel panel)
+            panel.Background = new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
+    }
+
+    private void SleepTimerManualRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is Panel panel)
+            panel.Background = Brushes.Transparent;
+    }
+
+    private void SleepTimerManualRow_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        // Clicking inside the TextBox only focuses it (apply happens on
+        // Enter/LostFocus); clicking the radio button lets the button's own
+        // command run. Anywhere else on the row selects Manual input and
+        // focuses the numeric box.
+        for (DependencyObject? current = e.OriginalSource as DependencyObject; current != null; current = VisualTreeHelper.GetParent(current))
+        {
+            if (current is TextBox || current is Button) return;
+            if (ReferenceEquals(current, sender)) break;
+        }
+        ViewModel?.SetSleepTimerCommand.Execute("manual");
+        SleepTimerManualTextBox?.Focus();
+        e.Handled = true;
+    }
+
+    // ---- Floating toast notifications (unified stack, sleep included) ----
+    // Each toast is a transparent clipping slot wrapper around ONE solid
+    // card: entrance/exit translate+fade animate the whole card as a single
+    // unit, never just its inner content (which left an empty shell behind).
+    // Slide-in: +48 -> 0 / opacity 0 -> 1 over 180ms CubicEase EaseOut.
+    // Exit (strictly sequential): Phase 1 whole card slides/fades right
+    // (+48, 150ms EaseIn, slot height untouched); Phase 2 only if a toast
+    // sits above — empty slot height collapses (200ms EaseOut) so toasts
+    // above glide down; the VM removes the item only from the final
+    // exit Storyboard.Completed.
+    private sealed class ToastPillState
+    {
+        public required ToastItem Item;
+        public required Border Wrapper;
+        public required Border Pill;
+        public required TranslateTransform Transform;
+        public required Border Accent;
+        public required Grid Spinner;
+        public required RotateTransform SpinnerRotate;
+        public required Border CheckBadge;
+        public required System.Windows.Shapes.Path SleepIcon;
+        public required TextBlock MessageText;
+        public required TextBlock ActionText;
+        public required Button CancelButton;
+        public PropertyChangedEventHandler? Handler;
+        public bool ExitStarted;
+        public bool CompleteCalled;
+        public Storyboard? CollapseStoryboard;
+        public DispatcherTimer? FallbackTimer;
+    }
+
+    private readonly Dictionary<ToastItem, ToastPillState> _toastPills = new();
+
+    private static void SlideToastIn(UIElement element, TranslateTransform transform)
+    {
+        transform.BeginAnimation(TranslateTransform.XProperty, null);
+        element.BeginAnimation(OpacityProperty, null);
+        transform.X = 48;
+        element.Opacity = 0;
+        var slide = new DoubleAnimation(48, 0, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        Timeline.SetDesiredFrameRate(slide, 120);
+        var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        Timeline.SetDesiredFrameRate(fade, 120);
+        transform.BeginAnimation(TranslateTransform.XProperty, slide, HandoffBehavior.SnapshotAndReplace);
+        element.BeginAnimation(OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private static System.Windows.Media.Animation.DoubleAnimation SlideToastOut(UIElement element, TranslateTransform transform, Action onCompleted)
+    {
+        transform.BeginAnimation(TranslateTransform.XProperty, null);
+        element.BeginAnimation(OpacityProperty, null);
+        var slide = new DoubleAnimation(transform.X, 48, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        var fade = new DoubleAnimation(element.Opacity, 0, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        slide.Completed += (_, _) => onCompleted();
+        transform.BeginAnimation(TranslateTransform.XProperty, slide, HandoffBehavior.SnapshotAndReplace);
+        element.BeginAnimation(OpacityProperty, fade, HandoffBehavior.SnapshotAndReplace);
+        return slide;
+    }
+
+    // Every toast (Sleep Timer included) is a normal ToastItem in the VM's
+    // collection; pills mirror collection order (newest at index 0 = top of
+    // the bottom-aligned stack, oldest calm at the bottom). Dismissal is
+    // two-phase sequential: IsDismissing plays the 150ms whole-card slide-out
+    // first, then (only if a toast sits above) the 200ms empty-slot height
+    // collapse here, and
+    // only then does the VM remove the item.
+    private void Toasts_CollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        var added = e.NewItems?.OfType<ToastItem>().ToList();
+        var removed = e.OldItems?.OfType<ToastItem>().ToList();
+        bool isReset = e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset;
+        int startIndex = e.NewStartingIndex;
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => ProcessToastCollectionChange(added, removed, isReset, startIndex)));
+            return;
+        }
+        ProcessToastCollectionChange(added, removed, isReset, startIndex);
+    }
+
+    private void ProcessToastCollectionChange(List<ToastItem>? added, List<ToastItem>? removed, bool isReset = false, int startIndex = -1)
+    {
+        if (ToastHost == null) return;
+        if (isReset)
+        {
+            foreach (var item in _toastPills.Keys.ToList()) DismissToastPill(item);
+        }
+        if (removed is not null)
+        {
+            foreach (var item in removed) DismissToastPill(item);
+        }
+        if (added is not null)
+        {
+            for (int i = 0; i < added.Count; i++)
+                ShowToastPill(added[i], startIndex >= 0 ? startIndex + i : -1);
+        }
+    }
+
+    private void ShowToastPill(ToastItem item, int index = -1)
+    {
+        if (_toastPills.ContainsKey(item)) return;
+
+        var transform = new TranslateTransform { X = 48 };
+        var accent = new Border
+        {
+            Width = 3,
+            CornerRadius = new CornerRadius(1.5),
+            Margin = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
+
+        var spinnerRotate = new RotateTransform();
+        var spinnerPath = new System.Windows.Shapes.Path
+        {
+            Data = Geometry.Parse("M7,1 A6,6 0 1 1 1,7"),
+            Stroke = new SolidColorBrush(Color.FromArgb(0xFF, 0xF5, 0x9E, 0x0B)),
+            StrokeThickness = 2,
+            StrokeStartLineCap = PenLineCap.Round,
+            Width = 14,
+            Height = 14,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = spinnerRotate
+        };
+        var spinner = new Grid
+        {
+            Width = 14,
+            Height = 14,
+            Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        spinner.Children.Add(spinnerPath);
+
+        var checkBadge = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x3B, 0x82, 0xF6)),
+            Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new System.Windows.Shapes.Path
+            {
+                Data = TryFindResource("Icon.Check") as Geometry,
+                Fill = new SolidColorBrush(Color.FromArgb(0xFF, 0x2E, 0x33, 0x3E)),
+                Stretch = Stretch.Uniform,
+                Width = 10,
+                Height = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+
+        var sleepIcon = new System.Windows.Shapes.Path
+        {
+            Data = TryFindResource("Icon.Sleep") as Geometry,
+            Fill = new SolidColorBrush(Color.FromArgb(0xFF, 0xB8, 0xC0, 0xD4)),
+            Stretch = Stretch.Uniform,
+            Width = 16,
+            Height = 16,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+
+        var messageText = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Colors.White),
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            LineHeight = 17,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 340
+        };
+        var actionText = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x7C, 0xC4, 0xFF)),
+            FontSize = 13,
+            FontWeight = FontWeights.Bold,
+            TextDecorations = TextDecorations.Underline,
+            Cursor = Cursors.Hand,
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var capturedItem = item;
+        actionText.MouseLeftButtonUp += (_, _) =>
+        {
+            ViewModel?.DismissToast(capturedItem);
+            ViewModel?.OpenHiddenFilesCommand.Execute(null);
+        };
+
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(10, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        content.Children.Add(spinner);
+        content.Children.Add(checkBadge);
+        content.Children.Add(sleepIcon);
+        content.Children.Add(messageText);
+        content.Children.Add(actionText);
+
+        var cancelButton = new Button
+        {
+            Width = 22,
+            Height = 22,
+            Margin = new Thickness(14, 0, 0, 0),
+            Padding = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand,
+            ToolTip = "Close sleep mode",
+            Content = new TextBlock
+            {
+                Text = "×",
+                Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0xB8, 0xC0, 0xD4)),
+                FontSize = 16,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        cancelButton.Click += (_, _) => ViewModel?.CancelSleepTimerCommand.Execute(null);
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.Children.Add(accent);
+        Grid.SetColumn(content, 1);
+        grid.Children.Add(content);
+        Grid.SetColumn(cancelButton, 2);
+        grid.Children.Add(cancelButton);
+
+        var pill = new Border
+        {
+            // Hug its own text width (no stretch to the widest toast).
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Background = new SolidColorBrush(Color.FromArgb(0xEB, 0x13, 0x18, 0x22)),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(14, 0, 14, 0),
+            MinHeight = 44,
+            Margin = new Thickness(0),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF), 0),
+                    new GradientStop(Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF), 1)
+                }
+            },
+            Effect = new DropShadowEffect { BlurRadius = 22, ShadowDepth = 6, Opacity = 0.45, Color = Colors.Black },
+            RenderTransform = transform,
+            Child = grid
+        };
+
+        // Transparent slot wrapper: Phase 2 collapses only this empty slot.
+        var wrapper = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            ClipToBounds = true,
+            Margin = new Thickness(0, 0, 0, 8),
+            Child = pill
+        };
+
+        var state = new ToastPillState
+        {
+            Item = item,
+            Wrapper = wrapper,
+            Pill = pill,
+            Transform = transform,
+            Accent = accent,
+            Spinner = spinner,
+            SpinnerRotate = spinnerRotate,
+            CheckBadge = checkBadge,
+            SleepIcon = sleepIcon,
+            MessageText = messageText,
+            ActionText = actionText,
+            CancelButton = cancelButton
+        };
+        state.Handler = (_, args) =>
+        {
+            if (args.PropertyName is nameof(ToastItem.IsDismissing))
+            {
+                if (item.IsDismissing)
+                    BeginToastExit(state);
+                else if (state.ExitStarted)
+                    RestoreToastPill(state);
+                return;
+            }
+            if (args.PropertyName is nameof(ToastItem.Message) or nameof(ToastItem.ActionText)
+                or nameof(ToastItem.IsLoading) or nameof(ToastItem.HasAction) or nameof(ToastItem.IsSleepTimer))
+                UpdateToastPill(state);
+        };
+        item.PropertyChanged += state.Handler;
+        _toastPills[item] = state;
+        UpdateToastPill(state);
+
+        int insertIndex = index >= 0 ? Math.Clamp(index, 0, ToastHost.Children.Count) : ToastHost.Children.Count;
+        ToastHost.Children.Insert(insertIndex, wrapper);
+        SlideToastIn(pill, transform);
+    }
+
+    private void UpdateToastPill(ToastPillState state)
+    {
+        var item = state.Item;
+        state.MessageText.Text = item.Message;
+        state.Accent.Background = new SolidColorBrush(item.IsLoading
+            ? Color.FromArgb(0xFF, 0xF5, 0x9E, 0x0B)
+            : Color.FromArgb(0xFF, 0x3B, 0x82, 0xF6));
+        state.Spinner.Visibility = item.IsLoading ? Visibility.Visible : Visibility.Collapsed;
+        if (item.IsLoading)
+        {
+            var spin = new DoubleAnimation(0, 360, TimeSpan.FromMilliseconds(850))
+            {
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            Timeline.SetDesiredFrameRate(spin, 120);
+            state.SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, spin, HandoffBehavior.SnapshotAndReplace);
+        }
+        else
+        {
+            state.SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+        }
+        state.CheckBadge.Visibility = item.HasAction ? Visibility.Visible : Visibility.Collapsed;
+        state.ActionText.Text = item.ActionText;
+        state.ActionText.Visibility = item.HasAction ? Visibility.Visible : Visibility.Collapsed;
+        state.SleepIcon.Visibility = item.IsSleepTimer ? Visibility.Visible : Visibility.Collapsed;
+        state.CancelButton.Visibility = item.IsSleepTimer ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // Strictly sequential exit (never parallel — parallel made the toast
+    // look like it shrinks/drops instead of sliding out):
+    //   Phase 1: the ENTIRE solid card (pill Border) slides/fades right
+    //            (+48, 150ms EaseIn) as one unit, slot Height unchanged.
+    //   Phase 2: only after Phase 1 completes, and only if another toast
+    //            sits above this one, the now-empty transparent slot's
+    //            Height collapses (200ms EaseOut) so the toasts above glide
+    //            down smoothly. Top/only toasts skip Phase 2.
+    // The item leaves the collection only from the final Completed callback
+    // (CompleteDismissToast, exactly-once + UI-thread dispatched).
+    // NOTE: Margin is a Thickness, not a double — never animate Margin.*; it
+    // is reset plainly after the collapse completes instead.
+    private void BeginToastExit(ToastPillState state)
+    {
+        if (state.ExitStarted) return;
+        state.ExitStarted = true;
+        SlideToastOut(state.Pill, state.Transform, () =>
+        {
+            if (!state.ExitStarted) return; // restored meanwhile
+            if (HasToastAbove(state))
+                CollapseToastPill(state);
+            else
+                InvokeCompleteDismiss(state);
+        });
+        ScheduleExitFallback(state);
+    }
+
+    private bool HasToastAbove(ToastPillState state)
+        => ToastHost?.Children.IndexOf(state.Wrapper) > 0;
+
+    private void CollapseToastPill(ToastPillState state)
+    {
+        var wrapper = state.Wrapper;
+        double actualHeight = wrapper.ActualHeight;
+        if (actualHeight > 0 && !double.IsNaN(actualHeight))
+        {
+            wrapper.MinHeight = 0;
+            wrapper.Height = actualHeight;
+
+            var heightAnim = new DoubleAnimation(actualHeight, 0, TimeSpan.FromMilliseconds(200))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Timeline.SetDesiredFrameRate(heightAnim, 120);
+            Storyboard.SetTarget(heightAnim, wrapper);
+            Storyboard.SetTargetProperty(heightAnim, new PropertyPath(HeightProperty));
+
+            var storyboard = new Storyboard();
+            storyboard.Children.Add(heightAnim);
+            storyboard.Completed += (_, _) =>
+            {
+                wrapper.Margin = new Thickness(0);
+                InvokeCompleteDismiss(state);
+            };
+            state.CollapseStoryboard = storyboard;
+            storyboard.Begin(wrapper);
+        }
+        else
+        {
+            // Not measured yet (Height was Auto/NaN): nothing safe to animate.
+            wrapper.Margin = new Thickness(0);
+            InvokeCompleteDismiss(state);
+        }
+    }
+
+    // Exactly-once, UI-thread dismissal completion. The VM additionally
+    // marshals removal onto its dispatcher and tolerates an already-removed
+    // item, so double-completion (storyboard + fallback) can never throw.
+    private void InvokeCompleteDismiss(ToastPillState state)
+    {
+        if (state.CompleteCalled) return;
+        state.CompleteCalled = true;
+        StopExitFallback(state);
+        if (Dispatcher.CheckAccess())
+        {
+            ViewModel?.CompleteDismissToast(state.Item);
+        }
+        else
+        {
+            var item = state.Item;
+            Dispatcher.BeginInvoke(new Action(() => ViewModel?.CompleteDismissToast(item)));
+        }
+    }
+
+    // Safety net only: if an element unloads mid-exit so a Storyboard never
+    // completes, force the same completion instead of stranding the item.
+    private void ScheduleExitFallback(ToastPillState state)
+    {
+        StopExitFallback(state);
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (_toastPills.ContainsKey(state.Item) && state.Item.IsDismissing)
+                InvokeCompleteDismiss(state);
+        };
+        state.FallbackTimer = timer;
+        timer.Start();
+    }
+
+    private static void StopExitFallback(ToastPillState state)
+    {
+        try { state.FallbackTimer?.Stop(); } catch { }
+        state.FallbackTimer = null;
+    }
+
+    private void RestoreToastPill(ToastPillState state)
+    {
+        state.ExitStarted = false;
+        state.CompleteCalled = false;
+        StopExitFallback(state);
+        try { state.CollapseStoryboard?.Stop(state.Wrapper); } catch { }
+        state.CollapseStoryboard = null;
+        state.Wrapper.BeginAnimation(HeightProperty, null);
+        state.Wrapper.Height = double.NaN;
+        state.Wrapper.MinHeight = 0;
+        state.Wrapper.Margin = new Thickness(0, 0, 0, 8);
+        state.Transform.BeginAnimation(TranslateTransform.XProperty, null);
+        state.Pill.BeginAnimation(OpacityProperty, null);
+        state.Transform.X = 0;
+        state.Pill.Opacity = 1;
+        UpdateToastPill(state);
+    }
+
+    // Collection removal happens only via CompleteDismissToast from the
+    // exit completion above, so detaching here never tears down a live
+    // animation.
+    private void DismissToastPill(ToastItem item)
+    {
+        if (!_toastPills.TryGetValue(item, out var state)) return;
+        _toastPills.Remove(item);
+        StopExitFallback(state);
+        if (state.Handler is not null) item.PropertyChanged -= state.Handler;
+        ToastHost?.Children.Remove(state.Wrapper);
+    }
+
+    private void ClearToastPills()
+    {
+        foreach (var state in _toastPills.Values.ToList())
+        {
+            if (state.Handler is not null) state.Item.PropertyChanged -= state.Handler;
+            ToastHost?.Children.Remove(state.Wrapper);
+        }
+        _toastPills.Clear();
     }
 
     private void SleepTimerGrid_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -6467,8 +11304,9 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     private void MoreOptionHide_Click(object sender, RoutedEventArgs e)
     {
-        var track = ViewModel?.BottomSheetTrack ?? ViewModel?.CurrentTrack;
-        CloseMoreOptionsPopup();
+        // Explicit clicked track first (the flyout captures it at build time);
+        // BottomSheetTrack/CurrentTrack are only fallbacks.
+        var track = sender as MusicTrack ?? ViewModel?.BottomSheetTrack ?? ViewModel?.CurrentTrack;
         ViewModel?.CloseFullPlayerCommand.Execute(null);
         if (track != null)
             ViewModel?.HideTrackCommand.Execute(track);
@@ -6546,8 +11384,71 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
 
     // â”€â”€â”€ Lyrics auto-scroll + slide animation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private CurrentlyPlayingPage _previousPlayingPage = CurrentlyPlayingPage.AlbumArt;
+    private double _wallpaperLuminance = 0.58;
+    private void ThemeEditorSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        => UpdateAdaptiveSliderContrast();
+
+    private void UpdateAdaptiveSliderContrast()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateAdaptiveSliderContrast));
+            return;
+        }
+
+        if (ViewModel is null) return;
+        double alpha = ViewModel.WallpaperAlphaOpacity;
+        double blur = ViewModel.WallpaperBlur;
+        AdaptiveSliderContrast.Apply(SeekSlider, _wallpaperLuminance, alpha, blur);
+        AdaptiveSliderContrast.Apply(MiniPlayerVolumeSlider, 0.18, alpha, blur);
+        AdaptiveSliderContrast.Apply(FullPlayerSeekSlider, 0.035, alpha, blur);
+        AdaptiveSliderContrast.Apply(ThemeEditAlphaSlider, _wallpaperLuminance, ViewModel.ThemeEditAlpha / 255d, ViewModel.ThemeEditBlur);
+        AdaptiveSliderContrast.Apply(ThemeEditBlurSlider, _wallpaperLuminance, ViewModel.ThemeEditAlpha / 255d, ViewModel.ThemeEditBlur);
+    }
+
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => OnViewModelPropertyChanged(sender, e)));
+            return;
+        }
+
+        if (e.PropertyName is nameof(MainViewModel.WallpaperAlpha) or nameof(MainViewModel.WallpaperBlur)
+            or nameof(MainViewModel.ThemeEditAlpha) or nameof(MainViewModel.ThemeEditBlur)
+            or nameof(MainViewModel.BackgroundImagePath) or nameof(MainViewModel.SelectedTheme))
+            UpdateAdaptiveSliderContrast();
+
+        // All toasts (Sleep Timer included) are driven exclusively by the
+        // Toasts collection (see Toasts_CollectionChanged); the VM keeps
+        // the sleep item's countdown text updated in place there.
+
+        if (e.PropertyName == nameof(MainViewModel.ShowPlaylistsOverlay)
+            && ViewModel?.ShowPlaylistsOverlay == true && !_playlistHeroEntered)
+        {
+            // Opening the popup outside an active hero flight: any morph tile
+            // left visible by an interrupted flight sits at ZIndex 100 above
+            // the popup (overlapping its corner). Collapse it here; during a
+            // reverse flight _playlistHeroEntered is true and this is skipped.
+            ResetPlaylistMorphVisual();
+            AnimateModalEntrance(PlaylistsModalPanel);
+        }
+
+        if (e.PropertyName is nameof(MainViewModel.Speed) or nameof(MainViewModel.Pitch)
+            or nameof(MainViewModel.SpeedButtonLabel) or nameof(MainViewModel.IsSpeedPitchModified)
+            or nameof(MainViewModel.LinkSpeedPitch))
+        {
+            UpdateSpeedPitchTriggerLabels();
+            RefreshSpeedPresetButtons();
+            RefreshSpeedLinkUI();
+        }
+        if (e.PropertyName == nameof(MainViewModel.Volume))
+        {
+            double volume = ViewModel?.Volume ?? 0;
+            _miniPlayerSpeakerAnimator.Update(volume);
+            _fullPlayerSpeakerAnimator.Update(volume);
+        }
+
         if (e.PropertyName == nameof(MainViewModel.CurrentLyricIndex))
             ScrollLyricsToCurrent();
         else if (e.PropertyName == nameof(MainViewModel.CurrentlyPlayingPage))
@@ -6560,6 +11461,7 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
             AnimateSearchBar();
         else if (e.PropertyName == nameof(MainViewModel.CurrentTrack))
         {
+            UpdateTrackTablesPlayingTrackId(ViewModel?.CurrentPlayingTrackId ?? -1);
             Dispatcher.BeginInvoke(() =>
             {
                 StartMiniTitleMarquee();
@@ -6607,28 +11509,73 @@ private void WindowMinimize_Click(object sender, RoutedEventArgs e)
         }
         else if (e.PropertyName == nameof(MainViewModel.IsDrawerOpen))
         {
+            // The rapid-click guard lives BEFORE the mutation (ToggleDrawer /
+            // Esc via TryBeginSidebarToggle), so by the time the property
+            // changes here the toggle is legitimate and must always animate -
+            // otherwise IsDrawerOpen and the drawer/pill desync.
             AnimateDrawerToggle(ViewModel?.IsDrawerOpen ?? false);
-            UpdateAppWindowTitleBarDragRegions();
+        }
+        else if (e.PropertyName is nameof(MainViewModel.ShowEqualizer) or nameof(MainViewModel.ShowSoundEffects) or nameof(MainViewModel.ShowPlaylistsOverlay))
+        {
+            if (ViewModel?.ShowEqualizer == true || ViewModel?.ShowSoundEffects == true || ViewModel?.ShowPlaylistsOverlay == true)
+            {
+                // Modal opening (WinUI parity): remember the exact underlying
+                // page, then slide the pill onto the modal button. While the
+                // modal is open ResolveSidebarSelectionTarget also returns
+                // the modal target, so route syncs cannot revert the pill.
+                // (Playlists overlay leaves CurrentView untouched, which is
+                // why its pill used to stay stuck on the underlying page.)
+                _underlyingSidebarRoute ??= ResolveRouteSidebarTarget();
+                UpdateSidebarSelectionIndicator(animate: true,
+                    targetOverride: ViewModel?.ShowEqualizer == true ? "equalizer"
+                        : ViewModel?.ShowSoundEffects == true ? "sound_effects" : "playlists",
+                    allowAutoScroll: true);
+                if (ViewModel?.ShowEqualizer == true) AnimateModalEntrance(EqModalPanel);
+                else if (ViewModel?.ShowSoundEffects == true) AnimateModalEntrance(SoundEffectsModalPanel);
+                // Playlists entrance is handled above with its hero guard.
+            }
+            else
+            {
+                // Modal closed (X / backdrop / Esc all clear the Show flags):
+                // slide the pill back to the exact underlying page captured
+                // on open, even if the route changed underneath meanwhile.
+                string? underlying = _underlyingSidebarRoute;
+                _underlyingSidebarRoute = null;
+                UpdateSidebarSelectionIndicator(animate: true, targetOverride: underlying, allowAutoScroll: true);
+            }
         }
         else if (e.PropertyName == nameof(MainViewModel.CanNavigateBack))
         {
-            UpdateAppWindowTitleBarDragRegions();
         }
-        else if (e.PropertyName == nameof(MainViewModel.IsStatusBarLoading))
+        else if (e.PropertyName == nameof(MainViewModel.CurrentTab))
         {
-            // Stop the perpetual status-bar pulsing dots when a background
-            // operation ends, so their RepeatBehavior=Forever clocks don't keep
-            // the render thread awake after the loading indicator is hidden.
-            if (ViewModel?.IsStatusBarLoading == false)
+            SynchronizeHeaderTabs(ViewModel!);
+        }
+        else if (e.PropertyName == nameof(MainViewModel.SelectedWallpaperCategory))
+        {
+            SynchronizeHeaderTabs(ViewModel!);
+        }
+        else if (e.PropertyName == nameof(MainViewModel.ArtistDetailActiveTab))
+        {
+            if (ViewModel != null)
+                ArtistDetailTabStrip.SelectedIndex = ViewModel.ArtistDetailActiveTab == "albums" ? 1 : 0;
+        }
+        else if (e.PropertyName is "ArtistTrackCount" or "ArtistAlbumCount")
+        {
+            if (ViewModel != null)
             {
-                StatusDot1.BeginAnimation(OpacityProperty, null);
-                StatusDot2.BeginAnimation(OpacityProperty, null);
-                StatusDot3.BeginAnimation(OpacityProperty, null);
+                ArtistDetailTabStrip.Tabs = ViewModel.ArtistDetailTabs;
+                ArtistDetailTabStrip.SelectedIndex = ViewModel.ArtistDetailActiveTab == "albums" ? 1 : 0;
             }
         }
 else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     {
-        UpdateAppWindowTitleBarDragRegions();
+    if (ViewModel is { } currentViewModel)
+    {
+        SynchronizeHeaderTabs(currentViewModel);
+        UpdateAdaptiveHeaderLayout();
+    }
+
     if (ViewModel?.CurrentView == "songs")
         BeginTracksSurfaceProbe("library-entry", IsSongsGridView ? "grid" : "list");
 
@@ -6636,11 +11583,29 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     // live editing affordance, they must not survive a navigation to one of the
     // other track pages (folder/genre/artist detail, favourites, most play, recent...).
     ClearColumnSelection();
+    ResetAllGridTransitionStates();
     // Clear hero flag when leaving artist detail so re-entry via
             // non-hero paths (e.g. Full Player -> Artist) won't trigger
             // the reverse hero animation on back.
             _navGen = NavGate.NewNavigation();
+            // Nav click / route change: reveal the target once if clipped.
+            UpdateSidebarSelectionIndicator(animate: true, allowAutoScroll: true);
             var cv = ViewModel?.CurrentView;
+            if (cv == "album_detail")
+            {
+                // Never let stale local Visibility override hide reused content or
+                // leave artist content rendered underneath album details.
+                if (ArtistDetailView != null)
+                {
+                    ArtistDetailView.Opacity = 1;
+                    ArtistDetailView.RenderTransform = Transform.Identity;
+                }
+            }
+            if (cv == "artist_detail" || cv == "album_detail")
+            {
+                RestoreDetailTrackLists();
+                QueueDetailTrackListRealization(cv == "artist_detail" ? ArtistDetailList : AlbumDetailListBox);
+            }
             if (cv != "artist_detail") _artistDetailEnteredViaHero = false;
             if (cv != "album_detail") _albumDetailEnteredViaHero = false;
 
@@ -6654,6 +11619,14 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
                     RunPageZoomChoreography();
             }
             EnsureDetailPageOpacity();
+            if (_pendingFullPlayerDetailEntrance && !_heroTransitionPending)
+            {
+                _pendingFullPlayerDetailEntrance = false;
+                if (enteredView == "artist_detail")
+                    PlayNonHeroDetailEntrance(ArtistDetailView, isArtist: true);
+                else if (enteredView == "album_detail")
+                    PlayNonHeroDetailEntrance(AlbumDetailView, isArtist: false);
+            }
             MusicPlayer.Diagnostics.NavigationProbe.ScheduleLayoutAndCompletion(Dispatcher);
             if (MusicPlayer.Diagnostics.NavigationProbe.Enabled)
                 LogHelper.LogInfo($"PAGE-ENTER-PREP ms={(Stopwatch.GetTimestamp() - pageEnterPrepStart) * 1000.0 / Stopwatch.Frequency:0.00} view={enteredView}");
@@ -6680,16 +11653,19 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
                 LogHelper.LogInfo($"[DISPLAYED-TRACKS-INVESTIGATION] itemsSourceHash={hash} genContainers={gen} panelChildren={pnl} generatorStatus={status} isGrid={IsSongsGridView}");
             }
         }
-        else if (e.PropertyName == nameof(MainViewModel.ShowOverflowMenu))
-            AnimateOverlay(OverflowMenuOverlay, OverflowMenuPanel, ViewModel?.ShowOverflowMenu ?? false);
         else if (e.PropertyName == nameof(MainViewModel.ShowSortMenu))
             AnimateOverlay(SortMenuOverlay, SortMenuPanel, ViewModel?.ShowSortMenu ?? false);
-        else if (e.PropertyName == nameof(MainViewModel.ShowTrackBottomSheet))
-            AnimateOverlay(TrackBottomSheetOverlay, TrackBottomSheetPanel, ViewModel?.ShowTrackBottomSheet ?? false);
         else if (e.PropertyName == nameof(MainViewModel.ShowTrackInfo))
             AnimateOverlay(TrackInfoOverlay, TrackInfoPanel, ViewModel?.ShowTrackInfo ?? false);
         else if (e.PropertyName == nameof(MainViewModel.ShowNewPlaylistOverlay))
+        {
             AnimateOverlay(NewPlaylistOverlay, NewPlaylistPanel, ViewModel?.ShowNewPlaylistOverlay ?? false);
+            if (!(ViewModel?.ShowNewPlaylistOverlay ?? false) && _returnToAddToPlaylistAfterCreate)
+            {
+                _returnToAddToPlaylistAfterCreate = false;
+                RestoreAddToPlaylistAfterCreate();
+            }
+        }
         else if (e.PropertyName == nameof(MainViewModel.ShowRenamePlaylistOverlay))
             AnimateOverlay(RenamePlaylistOverlay, RenamePlaylistPanel, ViewModel?.ShowRenamePlaylistOverlay ?? false);
     }
@@ -6699,6 +11675,9 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     private bool _fullPlayerTransitionInProgress;
     private long _fullPlayerTransitionVersion;
     private long _pageTransitionVersion;
+    private int _sidebarAnimGeneration;
+    private bool _sidebarAnimInProgress;
+    internal bool IsSidebarAnimationInProgress => _sidebarAnimInProgress;
 
     private void EnableTransitionBitmapCaching()
     {
@@ -6730,8 +11709,8 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         if (FullPlayerGrid == null) return;
         StopFpTitleMarquee();
         _fullPlayerTransitionInProgress = true;
-        var height = Math.Max(FullPlayerGrid.ActualHeight, ActualHeight);
-        if (height <= 0) height = 600;
+        var height = Math.Max(FullPlayerGrid.ActualHeight, 480);
+        if (height <= 0) height = 480;
 
         if (FullPlayerGrid.RenderTransform is not TranslateTransform tt)
         {
@@ -6772,7 +11751,6 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
             _fullPlayerTransitionInProgress = false;
             StartFpTitleMarquee();
             HideOccludedBackgroundLayers();
-            UpdateAppWindowTitleBarDragRegions();
         };
         tt.BeginAnimation(TranslateTransform.YProperty, slide, HandoffBehavior.SnapshotAndReplace);
     }
@@ -6836,7 +11814,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         if (FullPlayerGrid.Visibility != Visibility.Visible)
         {
             _fullPlayerTransitionInProgress = false;
-            FullPlayerGrid.Visibility = Visibility.Hidden;
+            FullPlayerGrid.Visibility = Visibility.Collapsed;
             DisableTransitionBitmapCaching();
             ShowOccludedBackgroundLayers();
             Dispatcher.BeginInvoke(
@@ -6849,13 +11827,13 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         ShowOccludedBackgroundLayers();
         EnableTransitionBitmapCaching();
 
-        var dur = TimeSpan.FromMilliseconds(slide ? 280 : 220);
-        var ease = new CubicEase { EasingMode = slide ? EasingMode.EaseIn : EasingMode.EaseInOut };
+        var dur = TimeSpan.FromMilliseconds(slide ? 300 : 220);
+        var ease = new CubicEase { EasingMode = slide ? EasingMode.EaseOut : EasingMode.EaseInOut };
 
         ResetTopBarTransitionState();
 
-        var height = Math.Max(FullPlayerGrid.ActualHeight, ActualHeight);
-        if (height <= 0) height = 600;
+        var height = Math.Max(FullPlayerGrid.ActualHeight, 480);
+        if (height <= 0) height = 480;
 
         var completion = new EventHandler((_, _) =>
         {
@@ -6864,8 +11842,8 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
             DisableTransitionBitmapCaching();
             ShowOccludedBackgroundLayers();
             FullPlayerGrid.BeginAnimation(OpacityProperty, null);
-            FullPlayerGrid.Visibility = Visibility.Hidden;
-            // Now that the grid is Hidden, reset pages to default state.
+            FullPlayerGrid.Visibility = Visibility.Collapsed;
+            // Now that the grid is Collapsed, reset pages to default state.
             SynchronizeFullPlayerPage(ViewModel?.CurrentlyPlayingPage ?? CurrentlyPlayingPage.AlbumArt);
             Dispatcher.BeginInvoke(
                 System.Windows.Threading.DispatcherPriority.Background,
@@ -6876,7 +11854,6 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
                 transform.BeginAnimation(TranslateTransform.YProperty, null);
                 transform.Y = 0;
             }
-            UpdateAppWindowTitleBarDragRegions();
             RunPendingNavigation();
         });
 
@@ -6913,7 +11890,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         if (ContentGrid != null) ContentGrid.Visibility = Visibility.Hidden;
         if (HeaderGlassLayer != null) HeaderGlassLayer.Visibility = Visibility.Hidden;
         if (TopBarControls != null) TopBarControls.Visibility = Visibility.Hidden;
-        if (SidebarBorder != null) SidebarBorder.Visibility = Visibility.Hidden;
+        if (SidebarDrawerHost != null) SidebarDrawerHost.Visibility = Visibility.Hidden;
         if (MiniPlayerBorder != null) MiniPlayerBorder.Visibility = Visibility.Hidden;
     }
 
@@ -6924,7 +11901,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         if (ContentGrid != null) ContentGrid.Visibility = Visibility.Visible;
         HeaderGlassLayer?.ClearValue(VisibilityProperty);
         TopBarControls?.ClearValue(VisibilityProperty);
-        SidebarBorder?.ClearValue(VisibilityProperty);
+        SidebarDrawerHost?.ClearValue(VisibilityProperty);
         MiniPlayerBorder?.ClearValue(VisibilityProperty);
         if (RootBorder != null && RootBorder.Background != System.Windows.Media.Brushes.Transparent)
             RootBorder.Background = System.Windows.Media.Brushes.Transparent;
@@ -7195,7 +12172,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
 
         LogHelper.LogInfo("[NAV-CAMPAIGN] complete");
         LogHelper.Flush();
-        Dispatcher.BeginInvoke(new Action(() => Application.Current.Shutdown()));
+        await Dispatcher.InvokeAsync(() => Application.Current.Shutdown());
     }
 
     private async System.Threading.Tasks.Task RunAllSongsCampaignAsync()
@@ -7292,7 +12269,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
 
         LogHelper.LogInfo("[ALLSONGS-CAMPAIGN] complete");
         LogHelper.Flush();
-        Dispatcher.BeginInvoke(new Action(() => Application.Current.Shutdown()));
+        await Dispatcher.InvokeAsync(() => Application.Current.Shutdown());
     }
 
     private async System.Threading.Tasks.Task RunScrollDiagCampaignAsync()
@@ -7332,7 +12309,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         await WaitForDispatcherIdleAsync();
         await System.Threading.Tasks.Task.Delay(600);
         var tracksListScroller = FindVisualChild<ScrollViewer>(AllSongsListBox);
-        await RunScrollBurstDiagAsync("tracks_list", tracksListScroller, () => AllSongsListBox != null ? GetItemsPanelChildCount(AllSongsListBox) : 0);
+        await RunScrollBurstDiagAsync("tracks_list", tracksListScroller, () => AllSongsListBox != null ? GetItemsPanelChildCount(AllSongsListBox.InnerListBox) : 0);
 
         // 2. Artists Tab
         SwitchTab("artists");
@@ -7360,7 +12337,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         }
 
         LogHelper.Flush();
-        Dispatcher.BeginInvoke(new Action(() => Application.Current.Shutdown()));
+        await Dispatcher.InvokeAsync(() => Application.Current.Shutdown());
     }
 
     private async System.Threading.Tasks.Task RunScrollBurstDiagAsync(string tabName, ScrollViewer? scroller, Func<int> realizedCounter)
@@ -7519,7 +12496,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
                 $"circle op={ArtistDetailCircle?.Opacity:0.00} isVis={ArtistDetailCircle?.IsVisible} " +
                 $"CG isVisible={ContentGrid.IsVisible} vis={ContentGrid.Visibility} op={ContentGrid.Opacity:0.00} size={ContentGrid.ActualWidth:0}x{ContentGrid.ActualHeight:0} " +
                 $"FP isVisible={FullPlayerGrid?.IsVisible} vis={FullPlayerGrid?.Visibility} op={FullPlayerGrid?.Opacity:0.00} y={yy} " +
-                $"MOPanel vis={MoreOptionsPanel?.Visibility} op={MoreOptionsPanel?.Opacity:0.00}");
+                $"");
         }
         catch (Exception ex)
         {
@@ -7531,6 +12508,8 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     {
         if (_heroTransitionPending || ContentGrid == null) return;
 
+        RestoreDetailTrackLists();
+
         // Reset inner children that PrepareDetailMixReveal hides during hero forward
         // but never restores on non-hero navigation paths.
         void ResetChild(FrameworkElement? fe)
@@ -7538,11 +12517,17 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
             if (fe == null) return;
             fe.BeginAnimation(OpacityProperty, null);
             fe.Opacity = 1;
-            if (fe.RenderTransform is TranslateTransform tr)
+            if (fe.RenderTransform is ScaleTransform scale)
+            {
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                scale.ScaleX = 1;
+                scale.ScaleY = 1;
+                fe.RenderTransform = Transform.Identity;
+            }
+            else if (fe.RenderTransform is TranslateTransform tr)
             {
                 tr.BeginAnimation(TranslateTransform.YProperty, null);
-                // PrepareDetailMixReveal also sets a BASE offset (-12/22); clearing
-                // only the animation would leave the row permanently shifted.
                 tr.Y = 0;
             }
         }
@@ -7557,7 +12542,32 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
             if (fe != ArtistDetailView && fe != AlbumDetailView) continue;
             fe.BeginAnimation(OpacityProperty, null);
             fe.Opacity = 1;
+            fe.RenderTransform = Transform.Identity;
+            fe.IsHitTestVisible = true;
         }
+
+        // Library tab surfaces must never inherit blocked input / dimmed
+        // opacity from a transition interrupted by FullPlayer/detail hops.
+        // Skipped while a tab slide is legitimately animating opacity/offset.
+        if (!_isTabSliding)
+        {
+            foreach (var panel in new[] { TabContent_Songs, TabContent_Artists, TabContent_Albums, TabContent_Genres, TabContent_Folders })
+            {
+                if (panel == null) continue;
+                panel.BeginAnimation(UIElement.OpacityProperty, null);
+                panel.Opacity = 1;
+                panel.RenderTransform = Transform.Identity;
+                panel.IsHitTestVisible = true;
+            }
+            if (TabSlideHost != null)
+            {
+                TabSlideHost.RenderTransform = Transform.Identity;
+                TabSlideHost.IsHitTestVisible = true;
+            }
+        }
+        Mouse.OverrideCursor = null;
+        Cursor = null;
+        ContentGrid.IsHitTestVisible = true;
         // Defer the recursive image-opacity reset so it cannot block the
         // Page Enter Animation's first frames. Visual correctness is preserved
         // because ContentGrid opacity animation still runs synchronously.
@@ -7694,60 +12704,598 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         target.BeginAnimation(OpacityProperty, op);
     }
 
-    private void AnimateDrawerToggle(bool open)
-    {
-        if (SidebarBorder == null || SidebarBrandButton == null || SidebarBrandName == null) return;
+    private bool _sidebarSelectionInitialized;
+    private bool _sidebarAutoScrollInProgress;
+    private bool _sidebarSlideInProgress;
+    // Sidebar target of the page open underneath an Equalizer / Sound
+    // Effects modal, captured on open and restored on close (WinUI parity).
+    private string? _underlyingSidebarRoute;
+    private string? _activeSidebarTarget = "home";
+    private string? _previousSidebarTarget = "home";
+    private List<(TextBlock Label, TranslateTransform Transform)>? _sidebarNavLabels;
 
-        double targetWidth = open ? 230 : 50;
-        var duration = TimeSpan.FromMilliseconds(280);
+    private List<(TextBlock Label, TranslateTransform Transform)> GetSidebarNavLabels()
+    {
+        if (_sidebarNavLabels != null) return _sidebarNavLabels;
+        var list = new List<(TextBlock, TranslateTransform)>(12);
+        Button?[] buttons =
+        {
+            NavHome, NavSongs, NavFolders, NavPlaylists, NavFavorites, NavRecent,
+            NavEqualizer, NavSoundEffects, NavThemes, NavSleepTimer, NavSettings
+        };
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            if (buttons[i]?.Content is Grid g && g.Children.Count > 0)
+            {
+                for (int c = 0; c < g.Children.Count; c++)
+                {
+                    if (g.Children[c] is TextBlock tb && tb.RenderTransform is TranslateTransform tt)
+                    {
+                        list.Add((tb, tt));
+                        break;
+                    }
+                }
+            }
+        }
+        _sidebarNavLabels = list;
+        return list;
+    }
+
+    private string? ResolveSidebarSelectionTarget()
+    {
+        var vm = ViewModel;
+        if (vm == null) return "home";
+        if (vm.ShowEqualizer) return "equalizer";
+        if (vm.ShowSoundEffects) return "sound_effects";
+        if (vm.ShowPlaylistsOverlay) return "playlists";
+        return ResolveRouteSidebarTarget();
+    }
+
+    /// <summary>Sidebar target derived only from the current route page
+    /// (ignoring modal overlays) - the underlying page a modal sits over.</summary>
+    private string? ResolveRouteSidebarTarget()
+    {
+        var vm = ViewModel;
+        if (vm == null) return "home";
+        return (vm.CurrentView ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "home" => "home",
+            "songs" or "hidden_files" or "artist_detail" or "album_detail" or "genre_detail" => "songs",
+            "folders" or "folder_detail" => "folders",
+            "playlists" or "playlist_detail" => "playlists",
+            "favorites" => "favorites",
+            "recent" or "recent_add" or "most_played" => "recent",
+            "theme" or "themes" or "theme_edit" => "themes",
+            "sleep_timer" => "sleep_timer",
+            "settings" or "status_bar_lyrics" => "settings",
+            _ => null
+        };
+    }
+
+    private Button? ResolveSidebarButton(string? target) => target switch
+    {
+        "home" => NavHome,
+        "songs" => NavSongs,
+        "folders" => NavFolders,
+        "playlists" => NavPlaylists,
+        "favorites" => NavFavorites,
+        "recent" => NavRecent,
+        "equalizer" => NavEqualizer,
+        "sound_effects" => NavSoundEffects,
+        "themes" => NavThemes,
+        "sleep_timer" => NavSleepTimer,
+        "settings" => NavSettings,
+        _ => null
+    };
+
+    /// <summary>Suppresses WPF's built-in instant bring-into-view jump
+    /// (triggered when a clicked nav button takes keyboard focus). Clipped
+    /// nav items are revealed smoothly by <see cref="SmoothScrollSidebarTo"/>.</summary>
+    private void SidebarNavButton_RequestBringIntoView(object sender, RequestBringIntoViewEventArgs e)
+        => e.Handled = true;
+
+    private void SidebarNavScrollViewer_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_sidebarAutoScrollInProgress)
+        {
+            // The combined scroll+pill animation owns the pill Y; only keep
+            // the viewport clip exact on every frame (no snap, no restart).
+            UpdateSidebarSelectionClip(ReferenceEquals(ResolveSidebarButton(_activeSidebarTarget), NavSettings));
+            return;
+        }
+        // Manual wheel/scrollbar scrolling: NEVER auto-scroll here.
+        UpdateSidebarSelectionIndicator(animate: false, allowAutoScroll: false);
+    }
+
+    private void SidebarNavScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
+        => UpdateSidebarSelectionIndicator(animate: false);
+
+    /// <summary>Clips the shared selection canvas to the nav viewport while the
+    /// active item is inside the scroll list, so the pill stops at the exact
+    /// same pixel line as the icon. Cleared for Settings (or during the slide),
+    /// letting the pill cross the divider smoothly.</summary>
+    private void UpdateSidebarSelectionClip(bool targetIsFooter)
+    {
+        if (SidebarSelectionCanvas == null) return;
+        if (targetIsFooter || SidebarNavScrollViewer is not { ActualHeight: > 0 })
+        {
+            SidebarSelectionCanvas.Clip = null;
+            return;
+        }
+        if (SidebarNavScrollViewer.ActualWidth <= 0 || SidebarNavScrollViewer.ActualHeight <= 0) return;
+        try
+        {
+            // TransformToVisual (like WinUI's TransformToVisual): the Canvas and
+            // the ScrollViewer are SIBLINGS, so TransformToAncestor would throw
+            // and silently leave the clip unset (the bleed).
+            Point origin = SidebarNavScrollViewer.TransformToVisual(SidebarSelectionCanvas).Transform(new Point(0, 0));
+            var viewport = new Rect(origin.X, origin.Y, SidebarNavScrollViewer.ActualWidth, SidebarNavScrollViewer.ActualHeight);
+            SidebarSelectionCanvas.Clip = new RectangleGeometry(viewport);
+        }
+        catch (InvalidOperationException) { }
+    }
+
+    /// <summary>220ms CubicEase scroll + pill slide, run together so the pill
+    /// lands on the button's final post-scroll position with no bleed.</summary>
+    private void SmoothScrollSidebarTo(Rect pillBounds, double targetOffset, double currentOffset)
+    {
+        _sidebarAutoScrollInProgress = true;
+        double finalY = pillBounds.Y - (targetOffset - currentOffset);
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
 
-        // The sidebar column stays on Auto for BOTH directions: an Auto column tracks the
-        // animated border frame-by-frame, so the page content slides smoothly while opening
-        // (identical to the already-smooth closing) instead of jumping ~180px the moment the
-        // toggle starts. Auto always measures >= the animated border, so nothing clips.
-        //
-        // ── GPU Bitmap Caching during sidebar slide ──
-        // Animating SidebarBorder.Width causes the Auto SidebarColumn to re-measure
-        // every frame, which triggers a full layout + render pass on ContentGrid
-        // (songs table, home cards, etc.) and the 4K wallpaper. On Intel HD 4400
-        // this exceeds the fill-rate budget and drops to ~20 FPS.
-        // Freezing the heavy layers into GPU textures for the 280ms duration
-        // eliminates re-rasterization — the compositor just composites cached bitmaps.
-        //
-        // A/B diagnosis: the probe can disable these caches for the sidebar path only
-        // (MUSICPLAYER_SIDEBAR_CACHE=none|fixed) so the claim above is measured, not
-        // assumed. With the probe disabled CacheMode is All and the production path
-        // below is byte-for-byte the previous behaviour.
+        var pillAnim = new DoubleAnimation
+        {
+            From = SidebarSelectionTranslateY.Y,
+            To = finalY,
+            Duration = TimeSpan.FromMilliseconds(220),
+            EasingFunction = ease
+        };
+        pillAnim.Completed += (_, _) =>
+        {
+            SidebarSelectionTranslateY.BeginAnimation(TranslateTransform.YProperty, null);
+            _sidebarAutoScrollInProgress = false;
+            UpdateSidebarSelectionIndicator(animate: false);
+        };
+        SidebarSelectionTranslateY.BeginAnimation(TranslateTransform.YProperty, pillAnim, HandoffBehavior.SnapshotAndReplace);
+
+        var scrollAnim = new DoubleAnimation
+        {
+            From = currentOffset,
+            To = targetOffset,
+            Duration = TimeSpan.FromMilliseconds(220),
+            EasingFunction = ease,
+            FillBehavior = FillBehavior.Stop
+        };
+        scrollAnim.Completed += (_, _) =>
+        {
+            // Safety net if the pill animation completed a frame earlier:
+            // land the scroll exactly on target and settle the pill.
+            _sidebarAutoScrollInProgress = false;
+            BeginAnimation(SidebarScrollOffsetProperty, null);
+            SidebarNavScrollViewer?.ScrollToVerticalOffset(targetOffset);
+            UpdateSidebarSelectionIndicator(animate: false);
+        };
+        BeginAnimation(SidebarScrollOffsetProperty, scrollAnim, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void SidebarNavButton_SizeChanged(object sender, SizeChangedEventArgs e)
+        => UpdateSidebarSelectionIndicator(animate: false);
+
+    private void UpdateSidebarSelectionIndicator(bool animate, string? targetOverride = null, bool allowAutoScroll = false)
+    {
+        if (SidebarBorder == null || SidebarSelectionHost == null || SidebarSelectionTranslateY == null
+            || SidebarSelectionPillHost == null || SidebarSelectionPillClip == null)
+            return;
+
+        string? target = targetOverride ?? ResolveSidebarSelectionTarget();
+        bool targetChanged = !string.Equals(_activeSidebarTarget, target, StringComparison.OrdinalIgnoreCase);
+        _activeSidebarTarget = target;
+
+        Button? selected = ResolveSidebarButton(target);
+        if (selected == null)
+        {
+            _sidebarSlideInProgress = false;
+            SidebarSelectionTranslateY.BeginAnimation(TranslateTransform.YProperty, null);
+            SidebarSelectionHost.Visibility = Visibility.Collapsed;
+            SidebarSelectionHost.Opacity = 0;
+            UpdateSidebarSelectionClip(targetIsFooter: false);
+            _sidebarSelectionInitialized = false;
+            return;
+        }
+
+        bool isFooterTarget = ReferenceEquals(selected, NavSettings);
+        // Keep the pill unclipped ONLY while sliding to/from Settings; for
+        // every scrollable target the canvas is clipped to the viewport.
+        bool crossingFooter = targetChanged
+            && (isFooterTarget || string.Equals(_previousSidebarTarget, "settings", StringComparison.OrdinalIgnoreCase));
+        _previousSidebarTarget = target;
+        if (crossingFooter) SidebarSelectionCanvas.Clip = null;
+        else UpdateSidebarSelectionClip(isFooterTarget);
+
+        if (!IsLoaded || !SidebarBorder.IsLoaded || !selected.IsLoaded
+            || SidebarBorder.ActualWidth <= 0 || selected.ActualHeight <= 0)
+            return;
+
+        Rect bounds;
+        try
+        {
+            // One shared pill over the whole sidebar: coordinates relative to
+            // the sidebar container so it can slide between the scrollable
+            // list and the fixed Settings footer.
+            bounds = selected.TransformToAncestor(SidebarBorder)
+                .TransformBounds(new Rect(0, 0, selected.ActualWidth, selected.ActualHeight));
+        }
+        catch (InvalidOperationException)
+        {
+            return;
+        }
+        if (bounds.Height <= 0) return;
+
+        // Items inside the scroll viewport must not paint over the footer:
+        // hide the pill when its button scrolled out (Settings is exempt).
+        if (!ReferenceEquals(selected, NavSettings) && !_sidebarAutoScrollInProgress)
+        {
+            try
+            {
+                var inViewport = selected.TransformToAncestor(SidebarNavScrollViewer)
+                    .TransformBounds(new Rect(0, 0, selected.ActualWidth, selected.ActualHeight));
+                if (inViewport.Bottom <= 0 || inViewport.Top >= SidebarNavScrollViewer.ViewportHeight)
+                {
+                    // Modal-owned selections still reveal their button via
+                    // the clipped smooth-scroll below; ordinary syncs keep
+                    // hiding the pill when scrolled out. "Modal-owned" must
+                    // also cover override-less syncs (drawer-collapse /
+                    // size / scroll callbacks) that fire while an EQ / Sound
+                    // Effects / Playlists modal is open - hiding there killed the slide
+                    // and left the pill on the underlying page.
+                    bool modalOwnsSelection = targetOverride is not null
+                        || ViewModel?.ShowEqualizer == true
+                        || ViewModel?.ShowSoundEffects == true
+                        || ViewModel?.ShowPlaylistsOverlay == true;
+                    if (!modalOwnsSelection)
+                    {
+                        _sidebarSlideInProgress = false;
+                        SidebarSelectionTranslateY.BeginAnimation(TranslateTransform.YProperty, null);
+                        SidebarSelectionHost.Visibility = Visibility.Collapsed;
+                        SidebarSelectionHost.Opacity = 0;
+                        _sidebarSelectionInitialized = false;
+                        return;
+                    }
+                }
+                if (allowAutoScroll && (inViewport.Top < 0 || inViewport.Bottom > SidebarNavScrollViewer.ViewportHeight))
+                {
+                    // Partially clipped AND this sync is allowed to reveal
+                    // (nav click / modal open-close, once): smooth-scroll the
+                    // list and slide the pill to its final post-scroll Y.
+                    // Manual scrolling (allowAutoScroll: false) never enters
+                    // here - the pill just tracks its button live below and
+                    // is cleanly clipped by the canvas as it leaves view,
+                    // instead of fighting the wheel and snapping back.
+                    double current = SidebarNavScrollViewer.VerticalOffset;
+                    double scrollTarget = inViewport.Top < 0
+                        ? current + inViewport.Top
+                        : current + (inViewport.Bottom - SidebarNavScrollViewer.ViewportHeight);
+                    scrollTarget = Math.Clamp(scrollTarget, 0, Math.Max(0, SidebarNavScrollViewer.ScrollableHeight));
+                    if (Math.Abs(scrollTarget - current) >= 0.5)
+                    {
+                        if (!_sidebarAnimInProgress)
+                        {
+                            double pillW = (ViewModel?.IsDrawerOpen ?? false) ? 202d : 38d;
+                            SidebarSelectionPillHost.Width = pillW;
+                            SidebarSelectionPillClip.Rect = new Rect(0, 0, pillW, 36d);
+                        }
+                        SidebarSelectionHost.Height = bounds.Height;
+                        SidebarSelectionHost.Visibility = Visibility.Visible;
+                        SidebarSelectionHost.Opacity = 1;
+                        SmoothScrollSidebarTo(bounds, scrollTarget, current);
+                    }
+                    return;
+                }
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        if (!_sidebarAnimInProgress)
+        {
+            double pillW = (ViewModel?.IsDrawerOpen ?? false) ? 202d : 38d;
+            SidebarSelectionPillHost.Width = pillW;
+            SidebarSelectionPillClip.Rect = new Rect(0, 0, pillW, 36d);
+        }
+
+        SidebarSelectionHost.Height = bounds.Height;
+        bool wasVisible = _sidebarSelectionInitialized && SidebarSelectionHost.Visibility == Visibility.Visible;
+        SidebarSelectionHost.Visibility = Visibility.Visible;
+        SidebarSelectionHost.Opacity = 1;
+
+        double previousY = SidebarSelectionTranslateY.Y;
+        if (!animate && (_sidebarAutoScrollInProgress || _sidebarSlideInProgress))
+        {
+            // A scroll-frame / drawer-collapse SizeChanged sync must not kill
+            // the running pill slide (modal opens collapse the drawer at the
+            // same moment) or snap to an intermediate position; the clip was
+            // already refreshed above. Completion settles the pill exactly.
+            return;
+        }
+        if (!animate || !targetChanged || !wasVisible || Math.Abs(previousY - bounds.Y) < 0.5)
+        {
+            _sidebarSlideInProgress = false;
+            SidebarSelectionTranslateY.BeginAnimation(TranslateTransform.YProperty, null);
+            SidebarSelectionTranslateY.Y = bounds.Y;
+            _sidebarSelectionInitialized = true;
+            return;
+        }
+
+        var slideAnim = new DoubleAnimation
+        {
+            From = previousY,
+            To = bounds.Y,
+            Duration = TimeSpan.FromMilliseconds(260),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        Timeline.SetDesiredFrameRate(slideAnim, 60);
+        // Re-apply the viewport clip once the slide settles (it was cleared
+        // only if the animation crossed the Settings footer).
+        slideAnim.Completed += (_, _) =>
+        {
+            _sidebarSlideInProgress = false;
+            if (!ReferenceEquals(ResolveSidebarButton(_activeSidebarTarget), NavSettings))
+                UpdateSidebarSelectionClip(targetIsFooter: false);
+        };
+        _sidebarSlideInProgress = true;
+        SidebarSelectionTranslateY.BeginAnimation(TranslateTransform.YProperty, slideAnim, HandoffBehavior.SnapshotAndReplace);
+        _sidebarSelectionInitialized = true;
+    }
+
+    private void SidebarDrawerHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        double h = Math.Max(0, e.NewSize.Height);
+        if (SidebarOuterBorderRect != null) SidebarOuterBorderRect.Height = h;
+        if (SidebarInnerBorderRect != null) SidebarInnerBorderRect.Height = Math.Max(0, h - 2);
+        if (SidebarClipGeometry != null && !_sidebarAnimInProgress)
+        {
+            double w = (ViewModel?.IsDrawerOpen ?? false) ? 216d : 52d;
+            SidebarClipGeometry.Rect = new Rect(0, 0, w, h);
+            UpdateSidebarDividerMargins(w);
+        }
+        UpdateSidebarSelectionIndicator(animate: false);
+    }
+
+    // The sidebar content is laid out at the full 216 width and revealed by
+    // animating the clip (52 collapsed <-> 216 expanded), so a plain stretched
+    // divider would always run into the clip's right edge when collapsed.
+    // Compensate the right margin against the current clip width so the line
+    // keeps a constant 10px visual inset from both capsule edges at any width
+    // (10..206 expanded, 10..42 collapsed - dead-center in the 52 pill).
+    private void UpdateSidebarDividerMargins(double clipWidth)
+    {
+        if (!double.IsFinite(clipWidth)) return;
+        double right = Math.Clamp(226d - clipWidth, 10d, 174d);
+        var margin = new Thickness(10, 6, right, 6);
+        if (SidebarNavSeparator != null && SidebarNavSeparator.Margin != margin)
+            SidebarNavSeparator.Margin = margin;
+        // Footer divider meets the ScrollViewer row pixel-to-pixel.
+        var footerMargin = new Thickness(10, 0, right, 6);
+        if (SidebarFooterSeparator != null && SidebarFooterSeparator.Margin != footerMargin)
+            SidebarFooterSeparator.Margin = footerMargin;
+    }
+
+    private TrackTableView?[] _trackTableViews = Array.Empty<TrackTableView?>();
+    private List<VirtualizingBalancedPanel>? _togglePanels;
+    private EventHandler? _sidebarRenderHandler;
+
+    private void FreezeTrackTableTransitionState(bool freeze)
+    {
+        for (int i = 0; i < _trackTableViews.Length; i++)
+        {
+            var list = _trackTableViews[i];
+            if (list == null || !list.IsVisible) continue;
+            list.SetDrawerTransitionActive(freeze);
+        }
+    }
+
+    private void StopSidebarRenderLoop()
+    {
+        if (_sidebarRenderHandler is not null)
+        {
+            CompositionTarget.Rendering -= _sidebarRenderHandler;
+            _sidebarRenderHandler = null;
+        }
+    }
+
+    private void AnimateDrawerToggle(bool open)
+    {
+        if (SidebarBorder == null || SidebarDrawerHost == null || SidebarClipGeometry == null || SidebarBrandName == null || SidebarColumn == null) return;
+
+        int generation = ++_sidebarAnimGeneration;
+        StopSidebarRenderLoop();
+
+        // Clear any leftover animation clocks so direct property writes apply immediately.
+        SidebarClipGeometry.BeginAnimation(RectangleGeometry.RectProperty, null);
+        SidebarClipGeometry.BeginAnimation(RectangleGeometry.RadiusXProperty, null);
+        SidebarClipGeometry.BeginAnimation(RectangleGeometry.RadiusYProperty, null);
+        SidebarOuterBorderRect?.BeginAnimation(FrameworkElement.WidthProperty, null);
+        SidebarOuterBorderRect?.BeginAnimation(System.Windows.Shapes.Rectangle.RadiusXProperty, null);
+        SidebarOuterBorderRect?.BeginAnimation(System.Windows.Shapes.Rectangle.RadiusYProperty, null);
+        SidebarInnerBorderRect?.BeginAnimation(FrameworkElement.WidthProperty, null);
+        SidebarInnerBorderRect?.BeginAnimation(System.Windows.Shapes.Rectangle.RadiusXProperty, null);
+        SidebarInnerBorderRect?.BeginAnimation(System.Windows.Shapes.Rectangle.RadiusYProperty, null);
+        SidebarBrandName.BeginAnimation(UIElement.OpacityProperty, null);
+        SidebarBrandNameTransform?.BeginAnimation(TranslateTransform.XProperty, null);
+
+        double startColW = SidebarColumn.ActualWidth > 0 ? SidebarColumn.ActualWidth : (open ? 68d : 232d);
+        double targetColW = open ? 232d : 68d;
+        _sidebarAnimInProgress = true;
+        double startClipW = SidebarClipGeometry.Rect.Width > 0 ? SidebarClipGeometry.Rect.Width : (open ? 52d : 216d);
+        double targetClipW = open ? 216d : 52d;
+        ResetAllCollectionGridOpacityAndCache();
+        var (activeScroller, activeItems, activePanel, isTrackGroup) = FindActiveCollectionGrid();
+        bool hasActiveCollectionGrid = activeScroller != null && activeItems != null && activePanel != null;
+        _togglePanels = hasActiveCollectionGrid ? new List<VirtualizingBalancedPanel> { activePanel! } : null;
+        // Always FLIP (single or rapid toggle): StartTrackGridFlip first stops
+        // any conflicting previous animation cleanly (no extra UpdateLayout)
+        // and then inverts FIRST → LAST for the latest target layout.
+        if (hasActiveCollectionGrid)
+            StartTrackGridFlip(activeScroller!, activeItems!, activePanel!, targetColW);
+        // Uniform soft-squircle outer corners (16) in both states: the clip,
+        // glass background and outer/inner border rects all share this
+        // radius, so the selection pill (12) nests cleanly with no bleed.
+        double startRadius = SidebarClipGeometry.RadiusX > 0 ? SidebarClipGeometry.RadiusX : 16d;
+        double targetRadius = 16d;
+        double startBrandX = SidebarBrandNameTransform?.X ?? (open ? -12d : 0d);
+        double targetBrandX = open ? 0d : -12d;
+        double startBrandOpacity = SidebarBrandName.Opacity;
+        double targetBrandOpacity = open ? 1d : 0d;
+
+        var navLabels = GetSidebarNavLabels();
+        double startLabelOpacity = navLabels.Count > 0 ? navLabels[0].Label.Opacity : (open ? 0d : 1d);
+        double targetLabelOpacity = open ? 1d : 0d;
+        double startLabelX = navLabels.Count > 0 ? navLabels[0].Transform.X : (open ? -12d : 0d);
+        double targetLabelX = open ? 0d : -12d;
+
+        if (open && SidebarBrandName.Visibility != Visibility.Visible)
+        {
+            SidebarBrandName.Opacity = 0d;
+            if (SidebarBrandNameTransform != null) SidebarBrandNameTransform.X = -12d;
+            SidebarBrandName.Visibility = Visibility.Visible;
+        }
+
         SidebarPerfProbe.BeginToggle(open, ViewModel?.CurrentView ?? "?",
             SidebarBorder, HeaderGlassSurface, ContentGrid, SidebarColumn);
 
         var cacheMode = SidebarPerfProbe.CacheMode;
-        bool cacheContent = cacheMode == SidebarCacheMode.All;
         bool cacheFixed = cacheMode == SidebarCacheMode.All || cacheMode == SidebarCacheMode.FixedOnly;
-        bool cacheContentGrid = cacheContent && ContentGrid != null && ContentGrid.Visibility == Visibility.Visible;
-        bool cacheHeader = cacheContent && HeaderGlassLayer != null;
         bool cacheBackground = cacheFixed && BackgroundImage != null;
         bool cacheGradient = cacheFixed && BackgroundGradientOverlay != null;
         bool cacheMiniPlayer = cacheFixed && MiniPlayerBorder != null;
 
         long cacheApplyStart = SidebarPerfProbe.BeginCacheApply();
-        if (cacheContentGrid) ContentGrid!.CacheMode = _fpTransitionCache;
-        if (cacheHeader) HeaderGlassLayer!.CacheMode = _fpTransitionCache;
+        FreezeTrackTableTransitionState(true);
+        if (ContentGrid != null) ContentGrid.IsHitTestVisible = false;
+        else if (AllSongsListBox != null) AllSongsListBox.IsHitTestVisible = false;
         if (cacheBackground) BackgroundImage!.CacheMode = _fpTransitionCache;
         if (cacheGradient) BackgroundGradientOverlay!.CacheMode = _fpTransitionCache;
         if (cacheMiniPlayer) MiniPlayerBorder!.CacheMode = _fpTransitionCache;
         SidebarPerfProbe.EndCacheApply(cacheApplyStart);
 
-        var widthAnim = new DoubleAnimation(SidebarBorder.ActualWidth, targetWidth, duration) { EasingFunction = ease };
-        widthAnim.Completed += (_, _) =>
+        const double durationMs = 200d;
+        long startTicks = Stopwatch.GetTimestamp();
+        double headerOriginY = 0d;
+        if (HeaderGlassSurface != null && HeaderGlassSurface.IsLoaded && RootBorder != null)
+            headerOriginY = HeaderGlassSurface.TransformToAncestor(RootBorder).Transform(new Point(0, 0)).Y;
+
+        _sidebarRenderHandler = (_, _) =>
         {
+            if (generation != _sidebarAnimGeneration)
+            {
+                StopSidebarRenderLoop();
+                return;
+            }
+
+            double elapsedMs = (Stopwatch.GetTimestamp() - startTicks) * 1000d / Stopwatch.Frequency;
+            double t = Math.Clamp(elapsedMs / durationMs, 0d, 1d);
+            double eased = 1d - Math.Pow(1d - t, 3d);
+
+            // ONE easedT drives column width, clip width, radius, pill,
+            // labels and brand: page and sidebar shrink/expand in lockstep.
+            double colW = Math.Round(startColW + (targetColW - startColW) * eased);
+            double clipW = startClipW + (targetClipW - startClipW) * eased;
+            double pillW = Math.Max(0d, clipW - 14d);
+            double radius = startRadius + (targetRadius - startRadius) * eased;
+            double brandX = startBrandX + (targetBrandX - startBrandX) * eased;
+            // Fade retiming on the same eased clock: expand fades in delayed
+            // (last 85%), collapse fades out within the first 65% so text is
+            // gone before the shrinking edge can slice through it. Slide X
+            // above/below stays on the full eased progress.
+            double fadeT = open
+                ? Math.Clamp((eased - 0.15) / 0.85, 0, 1)
+                : Math.Clamp((0.65 - eased) / 0.65, 0, 1);
+            double brandOp = open
+                ? startBrandOpacity + (targetBrandOpacity - startBrandOpacity) * fadeT
+                : startBrandOpacity * fadeT;
+            double labelOp = open
+                ? startLabelOpacity + (targetLabelOpacity - startLabelOpacity) * fadeT
+                : startLabelOpacity * fadeT;
+            double labelX = startLabelX + (targetLabelX - startLabelX) * eased;
+            double h = Math.Max(0d, SidebarDrawerHost.ActualHeight > 0 ? SidebarDrawerHost.ActualHeight : SidebarBorder.ActualHeight);
+
+            SidebarColumn.Width = new GridLength(colW, GridUnitType.Pixel);
+            SidebarClipGeometry.Rect = new Rect(0, 0, clipW, h);
+            UpdateSidebarDividerMargins(clipW);
+            SidebarClipGeometry.RadiusX = radius;
+            SidebarClipGeometry.RadiusY = radius;
+
+            if (SidebarSelectionPillHost != null && SidebarSelectionPillClip != null)
+            {
+                SidebarSelectionPillHost.Width = pillW;
+                SidebarSelectionPillClip.Rect = new Rect(0, 0, pillW, 36d);
+            }
+
+            if (SidebarOuterBorderRect != null)
+            {
+                SidebarOuterBorderRect.Width = clipW;
+                SidebarOuterBorderRect.RadiusX = radius;
+                SidebarOuterBorderRect.RadiusY = radius;
+            }
+            if (SidebarInnerBorderRect != null)
+            {
+                double innerRadius = Math.Max(0d, radius - 1d);
+                SidebarInnerBorderRect.Width = Math.Max(0d, clipW - 2d);
+                SidebarInnerBorderRect.RadiusX = innerRadius;
+                SidebarInnerBorderRect.RadiusY = innerRadius;
+            }
+
+            for (int i = 0; i < navLabels.Count; i++)
+            {
+                navLabels[i].Label.Opacity = labelOp;
+                navLabels[i].Transform.X = labelX;
+            }
+
+            if (_headerGlassBrush != null && RootBorder != null
+                && RootBorder.ActualWidth > 0 && RootBorder.ActualHeight > 0
+                && HeaderGlassSurface != null && HeaderGlassSurface.IsVisible && HeaderGlassSurface.ActualHeight > 0
+                && !(SidebarPerfProbe.FreezeGlassViewboxDuringMotion && SidebarPerfProbe.IsMotionActive))
+            {
+                // VisualBrush viewbox is in BackgroundImage local coordinates,
+                // which coincide with RootBorder coordinates (no bitmap scale).
+                double surfaceW = Math.Max(0d, RootBorder.ActualWidth - colW);
+                _headerGlassBrush.Viewbox = new Rect(
+                    colW,
+                    headerOriginY,
+                    surfaceW,
+                    HeaderGlassSurface.ActualHeight);
+            }
+
+            SidebarBrandName.Opacity = brandOp;
+            if (SidebarBrandNameTransform != null)
+                SidebarBrandNameTransform.X = brandX;
+            // Clip the title to the live sidebar width every frame (title
+            // starts at abs x=70, sidebar right edge = 10 + clipW) so it can
+            // never bleed onto page content mid-transition.
+            if (SidebarBrandName.Clip is RectangleGeometry brandClip)
+                brandClip.Rect = new Rect(0, -10, Math.Max(0, clipW - 60), 80);
+
+            if (t < 1d) return;
+
+            StopSidebarRenderLoop();
+            _sidebarAnimInProgress = false;
+            ResetActiveTrackGridFlip();
+            ResetAllCollectionGridOpacityAndCache();
+            if (_togglePanels is { } togglePanels)
+            {
+                foreach (var panel in togglePanels)
+                    // Always settle immediately at the end of the drawer
+                    // transition: no deferral, no freeze window.
+                    panel.SetTransitionFrozen(false, double.NaN, relayout: true);
+                _togglePanels = null;
+            }
+            if (!open)
+                SidebarBrandName.Visibility = Visibility.Collapsed;
+            FreezeTrackTableTransitionState(false);
+            if (ContentGrid != null) ContentGrid.IsHitTestVisible = true;
+            else if (AllSongsListBox != null) AllSongsListBox.IsHitTestVisible = true;
             SidebarPerfProbe.EndMotion();
 
-            // Release GPU caches — text is now razor-sharp again
             long cacheReleaseStart = SidebarPerfProbe.BeginCacheRelease();
-            if (cacheContentGrid) ContentGrid!.CacheMode = null;
-            if (cacheHeader) HeaderGlassLayer!.CacheMode = null;
             if (cacheBackground) BackgroundImage!.CacheMode = null;
             if (cacheGradient) BackgroundGradientOverlay!.CacheMode = null;
             if (cacheMiniPlayer) MiniPlayerBorder!.CacheMode = null;
@@ -7758,28 +13306,20 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
                 long finalGlassStart = SidebarPerfProbe.BeginFinalGlassUpdate();
                 UpdateGlassSurfaceBrushes();
                 SidebarPerfProbe.EndFinalGlassUpdate(finalGlassStart);
+                UpdateSidebarSelectionIndicator(animate: false);
 
                 long titleBarStart = SidebarPerfProbe.BeginTitleBarUpdate();
-                UpdateAppWindowTitleBarDragRegions();
                 SidebarPerfProbe.EndTitleBarUpdate(titleBarStart);
             }
             finally
             {
-                // Read the final widths after WPF has applied the animation's end
-                // value in a layout pass; reading inside Completed sees the last
-                // animated frame (e.g. 52 px instead of 50 px).
                 Dispatcher.BeginInvoke(
                     new Action(() => SidebarPerfProbe.EndToggle("completed")),
                     System.Windows.Threading.DispatcherPriority.Background);
             }
         };
-        SidebarBorder.BeginAnimation(FrameworkElement.WidthProperty, widthAnim);
-        SidebarBrandButton.BeginAnimation(
-            FrameworkElement.WidthProperty,
-            new DoubleAnimation(SidebarBrandButton.ActualWidth, targetWidth, duration) { EasingFunction = ease });
-        SidebarBrandName.BeginAnimation(
-            UIElement.OpacityProperty,
-            new DoubleAnimation(SidebarBrandName.Opacity, open ? 1 : 0, TimeSpan.FromMilliseconds(160)));
+
+        CompositionTarget.Rendering += _sidebarRenderHandler;
     }
 
     private void AnimateSlideToPage()
@@ -8029,8 +13569,100 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
         }
     }
 
+    private bool _isFpVolumeDragging;
+    private System.Windows.Threading.DispatcherTimer? _fpVolumeCollapseTimer;
+
+    private void FpVolume_MouseEnter(object sender, MouseEventArgs e)
+    {
+        _fpVolumeCollapseTimer?.Stop();
+        ExpandFpVolumeSlider();
+    }
+
+    private void FpVolume_MouseLeave(object sender, MouseEventArgs e) => ScheduleFpVolumeCollapse();
+
+    private void FpVolume_DragStarted(object sender, System.Windows.Controls.Primitives.DragStartedEventArgs e)
+    {
+        _isFpVolumeDragging = true;
+        _fpVolumeCollapseTimer?.Stop();
+    }
+
+    private void FpVolume_DragCompleted(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e)
+    {
+        _isFpVolumeDragging = false;
+        if (!FpVolumeControl.IsMouseOver) ScheduleFpVolumeCollapse();
+    }
+
+    private void ScheduleFpVolumeCollapse()
+    {
+        _fpVolumeCollapseTimer ??= new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(90)
+        };
+        _fpVolumeCollapseTimer.Tick -= FpVolumeCollapseTimer_Tick;
+        _fpVolumeCollapseTimer.Tick += FpVolumeCollapseTimer_Tick;
+        _fpVolumeCollapseTimer.Stop();
+        _fpVolumeCollapseTimer.Start();
+    }
+
+    private void FpVolumeCollapseTimer_Tick(object? sender, EventArgs e)
+    {
+        _fpVolumeCollapseTimer?.Stop();
+        if (_isFpVolumeDragging || FpVolumeControl.IsMouseOver) return;
+        CollapseFpVolumeSlider();
+    }
+
+    private void ExpandFpVolumeSlider()
+    {
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var duration = TimeSpan.FromMilliseconds(200);
+        FpVolumeSliderHost.BeginAnimation(FrameworkElement.WidthProperty,
+            new DoubleAnimation(FpVolumeSliderHost.Width, 136, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+        FpVolumeSliderHost.BeginAnimation(UIElement.OpacityProperty,
+            new DoubleAnimation(FpVolumeSliderHost.Opacity, 1, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+        FpVolumeSliderTransform.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(FpVolumeSliderTransform.X, 0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void CollapseFpVolumeSlider()
+    {
+        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+        var duration = TimeSpan.FromMilliseconds(180);
+        FpVolumeSliderHost.BeginAnimation(FrameworkElement.WidthProperty,
+            new DoubleAnimation(FpVolumeSliderHost.Width, 0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+        FpVolumeSliderHost.BeginAnimation(UIElement.OpacityProperty,
+            new DoubleAnimation(FpVolumeSliderHost.Opacity, 0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+        FpVolumeSliderTransform.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(FpVolumeSliderTransform.X, -12, duration) { EasingFunction = ease, FillBehavior = FillBehavior.HoldEnd }, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void ResetFpVolumeSlider()
+    {
+        _isFpVolumeDragging = false;
+        _fpVolumeCollapseTimer?.Stop();
+        FpVolumeSliderHost.BeginAnimation(FrameworkElement.WidthProperty, null);
+        FpVolumeSliderHost.BeginAnimation(UIElement.OpacityProperty, null);
+        FpVolumeSliderTransform.BeginAnimation(TranslateTransform.XProperty, null);
+        FpVolumeSliderHost.Width = 0;
+        FpVolumeSliderHost.Opacity = 0;
+        FpVolumeSliderTransform.X = -12;
+    }
+
+    private void SetFpVolumeForLyricsPage(bool lyrics)
+    {
+        if (lyrics)
+        {
+            ResetFpVolumeSlider();
+            FpVolumeControl.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            FpVolumeControl.Visibility = Visibility.Visible;
+        }
+    }
+
     private void SetLyricsButtonsWithoutAnimation(bool show)
     {
+        SetFpVolumeForLyricsPage(show);
         double lyricsOpacity = show ? 1 : 0;
         if (FpLyricsTextBtn != null)
         {
@@ -8055,6 +13687,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     private double _lyricsScrollFrom;
     private void AnimateLyricsButtons(bool show)
     {
+        SetFpVolumeForLyricsPage(show);
         var fadeDur = TimeSpan.FromMilliseconds(240);
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         double appear = show ? 1.0 : 0.0;
@@ -8080,6 +13713,7 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     {
         ViewModel!.ShowLyricsSpeedPanel = false;
         ViewModel!.ShowLyricsSettings = !ViewModel!.ShowLyricsSettings;
+        UpdateLyricsColorSwatches(ViewModel!.LyricsColor);
         AnimateLyricsSettingsPanel();
     }
 
@@ -8146,24 +13780,10 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     private void LyricsColor_Click(object sender, MouseButtonEventArgs e)
     {
         if (sender is Border { Tag: string color } && ViewModel != null)
-            ViewModel.LyricsColor = color;
-    }
-
-    private void LyricsStyle_Click(object sender, MouseButtonEventArgs e)
-    {
-        if (sender is Border { Tag: string style } && ViewModel != null)
         {
-            ViewModel.LyricsFontStyle = style;
-            UpdateLyricsStyleButtons(style);
+            ViewModel.LyricsColor = color;
+            UpdateLyricsColorSwatches(color);
         }
-    }
-
-    private void UpdateLyricsStyleButtons(string selected)
-    {
-        FpStyleNormal!.Background = new SolidColorBrush(selected == "Normal" ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
-        FpStyleItalic!.Background = new SolidColorBrush(selected == "Italic" ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
-        FpStyleMedium!.Background = new SolidColorBrush(selected == "Medium" ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
-        FpStyleBold!.Background = new SolidColorBrush(selected == "Bold" ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
     }
 
     private void LyricsDesktopToggle_Click(object sender, MouseButtonEventArgs e)
@@ -8234,10 +13854,12 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
     private void RelatedLyricsEdit_Click(object sender, RoutedEventArgs e)
     {
         HideRelatedLyricsPopup();
-        ViewModel!._navigatedFromFullPlayer = true;
-        ViewModel!.ShowFullPlayer = false;
+        // Stay on the FullPlayer: the editor is an in-player overlay.
         ViewModel?.OpenLrcEditCommand.Execute(null);
     }
+
+    private void LrcEditBackdrop_Click(object sender, MouseButtonEventArgs e)
+        => ViewModel?.CancelLrcEditCommand.Execute(null);
 
     private void RelatedLyricsOnline_Click(object sender, RoutedEventArgs e)
     {
@@ -8252,10 +13874,28 @@ else if (e.PropertyName == nameof(MainViewModel.CurrentView))
 
     private void RelatedLyricsLocal_Click(object sender, RoutedEventArgs e)
     {
+        if (ViewModel?.CurrentTrack is not { FilePath: { Length: > 0 } trackPath }) return;
+
+        // Native Windows picker, like WinUI 3. Stay in FullPlayer: no
+        // navigation, no player teardown.
+        string? folder = System.IO.Path.GetDirectoryName(trackPath);
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Select lyrics file",
+            Filter = "LRC Files (*.lrc)|*.lrc|All files (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false,
+            InitialDirectory = !string.IsNullOrEmpty(folder) && System.IO.Directory.Exists(folder)
+                ? folder
+                : Environment.GetFolderPath(Environment.SpecialFolder.MyMusic)
+        };
+
+        if (dialog.ShowDialog() != true) return; // Cancel: player + lyrics untouched
+
         HideRelatedLyricsPopup();
-        ViewModel!._navigatedFromFullPlayer = true;
-        ViewModel!.ShowFullPlayer = false;
-        ViewModel?.OpenLrcBrowserCommand.Execute(null);
+        // Same attach path the removed BROWSE LYRICS page used: bind the
+        // chosen .lrc to the current track and reload the active lyrics.
+        ViewModel.BindLyricFileCommand.Execute(dialog.FileName);
     }
 
     private double _lyricsScrollTo;

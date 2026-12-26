@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using MusicPlayer.ImageLoading;
 using MusicPlayer.ViewModels;
 
@@ -63,8 +64,58 @@ public sealed class AsyncArtistImage : Image
     private static void OnArtistNameChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var control = (AsyncArtistImage)d;
+        string? artist = control.ArtistName?.Trim();
+
+        // Permanent-cache fast path: bind the frozen bitmap synchronously
+        // without clearing Source first and without any opacity fade.
+        if (control.TryGetCachedArtwork(artist) is { } cached)
+        {
+            control.CancelPendingRequest();
+            control.BeginAnimation(OpacityProperty, null);
+            control.Opacity = 1.0;
+            if (!ReferenceEquals(control.Source, cached)) control.Source = cached;
+            control.StoreCachedArtwork(artist, cached);
+            return;
+        }
+
         control.ResetForNewArtist();
         control.RequestImage();
+    }
+
+    private BitmapSource? TryGetCachedArtwork(string? artist)
+    {
+        if (string.IsNullOrWhiteSpace(artist)) return null;
+        if (ImageLoadingCoordinator.Instance?.TryGetPermanentArtistArtwork(artist) is { } permanent)
+            return permanent;
+
+        var vm = _viewModel ?? Application.Current?.MainWindow?.DataContext as MainViewModel;
+        if (vm != null && vm.ArtistImageCache.TryGetValue(artist, out var cached) && cached is BitmapSource bitmap)
+        {
+            try
+            {
+                if (bitmap.CanFreeze && !bitmap.IsFrozen) bitmap.Freeze();
+            }
+            catch (InvalidOperationException) { return null; }
+            return bitmap;
+        }
+        return null;
+    }
+
+    private void StoreCachedArtwork(string? artist, BitmapSource artwork)
+    {
+        if (string.IsNullOrWhiteSpace(artist)) return;
+        var vm = _viewModel ?? Application.Current?.MainWindow?.DataContext as MainViewModel;
+        vm?.ArtistImageCache.TryAdd(artist, artwork); // permanent; never trimmed
+        ImageLoadingCoordinator.Instance?.RememberArtistArtwork(artist, artwork);
+    }
+
+    private void CancelPendingRequest()
+    {
+        _requestCts?.Cancel();
+        _requestCts?.Dispose();
+        _requestCts = null;
+        _pendingArtist = null;
+        Interlocked.Increment(ref _requestVersion);
     }
 
     /// <summary>
@@ -75,18 +126,10 @@ public sealed class AsyncArtistImage : Image
     /// </summary>
     private void ResetForNewArtist()
     {
-        // Cancel any in-flight request for the previous artist
-        _requestCts?.Cancel();
-        _requestCts?.Dispose();
-        _requestCts = null;
+        // Cancel only because the container is being rebound to a different
+        // artist. Scrolling off-screen (Unloaded) must never cancel the load.
+        CancelPendingRequest();
 
-        // The in-flight guard must not survive a reset. A recycled container is
-        // unloaded and loaded again; if the guard still named the artist, the
-        // re-load request was short-circuited and the card stayed blank even
-        // though the image was already cached.
-        _pendingArtist = null;
-
-        Interlocked.Increment(ref _requestVersion);
         BeginAnimation(OpacityProperty, null);
         Opacity = 1.0;
         Source = null;
@@ -103,7 +146,8 @@ public sealed class AsyncArtistImage : Image
     {
         if (_viewModel != null) _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _viewModel = null;
-        ResetForNewArtist();
+        // Deliberately keep any in-flight portrait request alive: once decoded
+        // it is stored permanently, so scrolling back is a synchronous cache hit.
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -121,7 +165,20 @@ public sealed class AsyncArtistImage : Image
         var vm = _viewModel ?? (Application.Current?.MainWindow?.DataContext as MainViewModel);
         if (vm == null) return;
 
-        // Cancel previous request if artist changed
+        // Synchronous permanent-cache bind: never clear a valid portrait and
+        // never start another decode for an artist already resolved this session.
+        if (TryGetCachedArtwork(artist) is { } cached)
+        {
+            _pendingArtist = null;
+            BeginAnimation(OpacityProperty, null);
+            Opacity = 1.0;
+            if (!ReferenceEquals(Source, cached)) Source = cached;
+            StoreCachedArtwork(artist, cached);
+            MusicPlayer.Diagnostics.ScrollDiagHarness.RecordSourceUpdate();
+            return;
+        }
+
+        // Cancel previous request only when a different artist is requested.
         if (!string.IsNullOrEmpty(artist) &&
             string.Equals(_pendingArtist, artist, StringComparison.OrdinalIgnoreCase))
         {
@@ -179,10 +236,10 @@ public sealed class AsyncArtistImage : Image
         }
 
         // Check VM cache first (fast path)
-        if (vm.ArtistImageCache.TryGetValue(artist, out var cached))
+        if (vm.ArtistImageCache.TryGetValue(artist, out var vmCached))
         {
             _pendingArtist = null;
-            Source = cached;
+            if (!ReferenceEquals(Source, vmCached)) Source = vmCached;
             MusicPlayer.Diagnostics.ScrollDiagHarness.RecordSourceUpdate();
             return;
         }
@@ -196,21 +253,16 @@ public sealed class AsyncArtistImage : Image
             if (coordCached != null)
             {
                 var image = vm.ArtistImageCache.GetOrAdd(artist, coordCached);
-                vm.TrimArtistImageCache(artist);
                 _pendingArtist = null;
-                Source = image;
+                if (!ReferenceEquals(Source, image)) Source = image;
                 return;
             }
         }
+        if (coord == null) return;
 
-        // Check if we have a cached path (triggers async load via coordinator)
-        if (!vm.ArtistImages.TryGetValue(artist, out var path) || string.IsNullOrWhiteSpace(path))
-        {
-            Source = null;
-            return;
-        }
-
-        // Request via centralized coordinator with proper priority
+        // Request via centralized coordinator with proper priority. No cached
+        // path is required: the provider resolves/fetches on demand for the
+        // visible card only, then stores the portrait permanently.
         _pendingArtist = artist;
         var requestCts = _requestCts.Token;
 
@@ -220,6 +272,7 @@ public sealed class AsyncArtistImage : Image
         _ = coord.LoadArtistImageAsync(artist, isHighRes: false, priority, requestCts)
             .ContinueWith(task =>
             {
+                if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
                 Dispatcher.BeginInvoke(() =>
                 {
                     if (requestCts.IsCancellationRequested) return;
@@ -228,18 +281,12 @@ public sealed class AsyncArtistImage : Image
 
                     if (task.Status == TaskStatus.RanToCompletion && task.Result != null)
                     {
-                        // The image is in hand: release the in-flight guard so the next
-                        // trigger (a recycled container, an artist-images notification)
-                        // can take the fast cache paths instead of being short-circuited.
                         if (string.Equals(_pendingArtist, artist, StringComparison.OrdinalIgnoreCase))
                             _pendingArtist = null;
-                        Opacity = 0.0;
-                        Source = task.Result;
-                        var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(110))
-                        {
-                            EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut }
-                        };
-                        BeginAnimation(OpacityProperty, fadeIn);
+                        Opacity = 1.0; // cached artist thumbnail appears immediately; no scroll fade
+                        if (!ReferenceEquals(Source, task.Result)) Source = task.Result;
+                        if (task.Result is BitmapSource bitmap)
+                            StoreCachedArtwork(artist, bitmap);
                         MusicPlayer.Diagnostics.ScrollDiagHarness.RecordSourceUpdate();
                     }
                     else if (IsLoaded && string.Equals(ArtistName?.Trim(), artist, StringComparison.OrdinalIgnoreCase))

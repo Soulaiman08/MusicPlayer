@@ -12,8 +12,8 @@ namespace MusicPlayer.Views;
 public static class MotionTokens
 {
     public static TimeSpan PageEnter => TimeSpan.FromMilliseconds(130);
-    public static TimeSpan HeroMorph => TimeSpan.FromMilliseconds(260);
-    public static TimeSpan TabSlide => TimeSpan.FromMilliseconds(260);
+    public static TimeSpan HeroMorph => TimeSpan.FromMilliseconds(350);
+    public static TimeSpan TabSlide => TimeSpan.FromMilliseconds(170);
     public static TimeSpan ReverseRevealLead => TimeSpan.FromMilliseconds(40);
     public static TimeSpan ReverseRevealFollow => TimeSpan.FromMilliseconds(110);
     public static TimeSpan ReverseRevealLeadDuration => TimeSpan.FromMilliseconds(150);
@@ -27,6 +27,29 @@ public static class MotionTokens
 
     public static CubicEase EaseOut { get; } = CreateEase(EasingMode.EaseOut);
     public static CubicEase EaseIn { get; } = CreateEase(EasingMode.EaseIn);
+
+    /// <summary>
+    /// Creates a WPF key-spline animation matching a WinUI Composition
+    /// CubicBezierEasingFunction. WPF's CubicEase is not equivalent to an
+    /// arbitrary four-control-point curve.
+    /// </summary>
+    public static DoubleAnimationUsingKeyFrames SplineAnimation(
+        double from,
+        double to,
+        TimeSpan duration,
+        double controlPoint1X,
+        double controlPoint1Y,
+        double controlPoint2X,
+        double controlPoint2Y)
+    {
+        var animation = new DoubleAnimationUsingKeyFrames { Duration = duration };
+        animation.KeyFrames.Add(new DiscreteDoubleKeyFrame(from, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        animation.KeyFrames.Add(new SplineDoubleKeyFrame(
+            to,
+            KeyTime.FromTimeSpan(duration),
+            new KeySpline(controlPoint1X, controlPoint1Y, controlPoint2X, controlPoint2Y)));
+        return animation;
+    }
 
     private static CubicEase CreateEase(EasingMode mode)
     {

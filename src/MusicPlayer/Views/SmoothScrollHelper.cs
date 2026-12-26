@@ -30,10 +30,12 @@ namespace MusicPlayer.Views;
 ///     integrates Position += Velocity × dt until the target is reached;
 ///     arrival snaps the last remainder (no sub-pixel crawl).
 ///
-/// The attached VerticalOffsetProperty still drives
-/// ScrollViewer.ScrollToVerticalOffset each frame (60fps layout), exactly
-/// like the previous animation-clock design, but the clock is gone: no
-/// FillBehavior snapback, no base-value (0.0) callback, no Completed closure.
+/// The attached VerticalOffsetProperty drives
+/// ScrollViewer.ScrollToVerticalOffset each frame, but the virtualizing panel
+/// now applies the sub-pixel delta as a GPU render transform: scrolling inside
+/// the realized row window no longer re-runs measure/arrange. The clock is
+/// gone too — no FillBehavior snapback, no base-value (0.0) callback, no
+/// Completed closure.
 ///
 /// Profiling (counter semantics):
 ///   starts   — motion sessions begun on a viewer
@@ -77,11 +79,6 @@ public static class SmoothScrollHelper
 
     private const int    HeavyBurstThreshold = 4;    // ≥4 wheels arriving mid-flight = sustained burst
     private const double MaxStepMs           = 50.0; // clamp dt after stalls/window pauses
-    // Floor for the step gate: step on every render pass once this gap
-    // elapses (~140Hz pump measured during bursts → bounded at 250Hz by this
-    // floor, and self-limited further by render duration). Keeps the
-    // presented frame's temporal error ≤ one pump interval.
-    private const double MinStepGapMs        = 4.0;
 
     // ═══════════════════════════════════════════════════════════════
     //  FEEL TUNING — all scroll-character knobs in ONE place.
@@ -111,10 +108,10 @@ public static class SmoothScrollHelper
     // Absolute safety net: extended to 1200ms to allow long continuous glides to settle naturally.
     private const double MaxFlightMs       = 1200.0;
 
-    // Micro-pixel guard: offsets changing by less than this are not pushed
-    // into ScrollToVerticalOffset — redundant sub-pixel measure/arrange passes
-    // during the tail are discarded, so structural updates freeze sooner.
-    private const double MicroPixelEpsilon = 0.2;
+    // Sub-pixel guard: offsets changing by less than this are not pushed through
+    // the scroll path. Tiny sub-pixel deltas accumulate until they reach the
+    // threshold or motion settles; deceleration remains silky to the final settle.
+    private const double MicroPixelEpsilon = 0.15;
 
     // ── Per-viewer cached state — one instance, zero per-event allocation ──
     private sealed class ViewerState
@@ -128,13 +125,15 @@ public static class SmoothScrollHelper
         public long       LastStepTicks;  // Stopwatch timestamp of the previous integration step
         public bool       MotionActive;   // true while the shared timer must tick this viewer
         public bool       Dragging;       // press is held as a drag on this viewer
+        public VirtualizingBalancedPanel? ScrollPanel; // cached VBP when this viewer hosts one
 
         public ViewerState(ScrollViewer owner)
         {
             Owner          = owner;
             Position       = owner.VerticalOffset;
             Target         = owner.VerticalOffset;
-            owner.LayoutUpdated += OnOwnerLayoutUpdated;
+            if (ProfilingEnabled)
+                owner.LayoutUpdated += OnOwnerLayoutUpdated; // diagnostics only; never a scroll-path hook
         }
     }
 
@@ -182,13 +181,57 @@ public static class SmoothScrollHelper
         _applyingMotion = true;
         try
         {
-            sv.ScrollToVerticalOffset(newOffset);
+            // Fast path: drive the VirtualizingBalancedPanel's IScrollInfo
+            // directly. ScrollViewer.ScrollToVerticalOffset enqueues a command
+            // processed in LayoutUpdated (a second arrange pass per frame);
+            // panel.SetVerticalOffset applies the offset in one arrange max,
+            // scrolling inside the realized window as a pure GPU translate.
+            var panel = ResolveScrollPanel(sv);
+            if (panel != null)
+                panel.SetVerticalOffset(newOffset);
+            else
+                sv.ScrollToVerticalOffset(newOffset);
             if (ProfilingEnabled) _layPendingSince = Stopwatch.GetTimestamp();
         }
         finally
         {
             _applyingMotion = false;
         }
+    }
+
+    // Cached lookup of the VirtualizingBalancedPanel hosted by this viewer.
+    // The cached instance is re-verified every call (ScrollOwner identity),
+    // so a re-created or re-parented panel re-resolves transparently.
+    private static VirtualizingBalancedPanel? ResolveScrollPanel(ScrollViewer sv)
+    {
+        _states.TryGetValue(sv, out var state);
+
+        var panel = state?.ScrollPanel;
+        if (panel != null && ReferenceEquals(panel.ScrollOwner, sv))
+            return panel;
+
+        panel = FindVirtualizingBalancedPanel(sv, sv);
+        if (panel != null && !ReferenceEquals(panel.ScrollOwner, sv))
+            panel = null;
+
+        if (state != null) state.ScrollPanel = panel;
+        return panel;
+    }
+
+    // Depth-first visual-tree search for a VirtualizingBalancedPanel whose
+    // ScrollOwner is this ScrollViewer (i.e. CanContentScroll=true hosts).
+    private static VirtualizingBalancedPanel? FindVirtualizingBalancedPanel(DependencyObject root, ScrollViewer owner)
+    {
+        if (root is VirtualizingBalancedPanel vbp && ReferenceEquals(vbp.ScrollOwner, owner))
+            return vbp;
+
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindVirtualizingBalancedPanel(VisualTreeHelper.GetChild(root, i), owner);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     // ── Per-viewer tables ──────────────────────────────────────────
@@ -249,15 +292,17 @@ public static class SmoothScrollHelper
         VirtualizingPanel.SetIsVirtualizing(sv, true);
         VirtualizingPanel.SetVirtualizationMode(sv, VirtualizationMode.Recycling);
         VirtualizingPanel.SetScrollUnit(sv, ScrollUnit.Pixel);
-        VirtualizingPanel.SetCacheLengthUnit(sv, VirtualizationCacheLengthUnit.Item);
-        VirtualizingPanel.SetCacheLength(sv, new VirtualizationCacheLength(4, 4));
+        // CacheLength is intentionally left to each surface (Tracks uses 2.5 Page;
+        // grid views use their own page-based buffer). Overriding it here made
+        // every smooth-scrolled list share an unrelated item buffer.
 
         // Instant response — no deferred ghost scroll (keeps the animation clock
         // the single source of truth for the offset).
         sv.IsDeferredScrollingEnabled = false;
 
-        // Hardware-accelerated HighQuality bilinear scaling for crisp images without GPU downsampling stall.
-        RenderOptions.SetBitmapScalingMode(sv, BitmapScalingMode.HighQuality);
+        // Bilinear is the cheapest acceleration-friendly scaling mode for a
+        // scrolling virtualized surface; HighQuality/Fant resamples every frame.
+        RenderOptions.SetBitmapScalingMode(sv, BitmapScalingMode.Linear);
 
         _configured.Add(sv, new object());
     }
@@ -379,7 +424,6 @@ public static class SmoothScrollHelper
     // the list is at rest.
     private static bool _motionRenderingActive;
     private static long  _lastMotionStepTicks;
-    private static DispatcherTimer? _paceTimer;
     private static double _paceMult = 0.83;
     private static bool   _paceMultRead;
     private static double _achievedGapMs; // EWMA of accepted step gaps (SSCB diagnostics)
@@ -406,12 +450,10 @@ public static class SmoothScrollHelper
     private static void EnsureMotionRendering(ScrollViewer sv)
     {
         _lastMotionStepTicks = 0L;
-        _paceTimer?.Stop();
         if (!_motionRenderingActive)
         {
             _motionRenderingActive = true;
             CompositionTarget.Rendering += OnMotionRendering;
-            EnsureHighPrecisionTimer(true);
         }
     }
 
@@ -425,95 +467,14 @@ public static class SmoothScrollHelper
     private static bool _layoutGateBusy;
     private static bool _applyingMotion;
 
-    // One-shot scheduled for the exact time the next step falls due. Render
-    // passes that arrive before the deadline are consumed by the pace gate;
-    // without this arm the pump would have to be re-invalidated immediately
-    // (render-spin), and without a scheduled follow-up the pump could strand
-    // while a step is still due. Fires at Render priority so the kick lands in
-    // the next composition pass; the 1ms OS timer granularity is already
-    // guaranteed during motion by timeBeginPeriod(1).
-    private static void ArmPaceTimer(double remainingMs)
-    {
-        if (_paceTimer == null)
-        {
-            _paceTimer = new DispatcherTimer(DispatcherPriority.Render)
-            {
-                Interval = TimeSpan.FromMilliseconds(1)
-            };
-            _paceTimer.Tick += (_, _) =>
-            {
-                _paceTimer.Stop();
-                if (ProfilingEnabled)
-                {
-                    double lagMs = (Stopwatch.GetTimestamp() - _paceArmTicks) * 1000.0
-                                   / Stopwatch.Frequency - _paceIntervalMs;
-                    Profiler.RecordTickLag(lagMs);
-                }
-                bool any = false;
-                foreach (var kv in _states)
-                {
-                    if (!kv.Value.MotionActive) continue;
-                    kv.Value.Owner.InvalidateVisual();
-                    any = true;
-                }
-                if (!any) EnsureHighPrecisionTimer(false);
-            };
-        }
-        if (remainingMs < 1.0) remainingMs = 1.0;
-        _paceIntervalMs = remainingMs;
-        _paceArmTicks   = Stopwatch.GetTimestamp();
-        _paceTimer.Interval = TimeSpan.FromMilliseconds(remainingMs);
-        _paceTimer.Start();
-    }
-
-    private static long   _paceArmTicks;
-    private static double _paceIntervalMs;
-
-    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
-    private static extern uint TimeBeginPeriod(uint uMilliseconds);
-
-    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
-    private static extern uint TimeEndPeriod(uint uMilliseconds);
-
-    private static bool _timePeriodActive;
-
-    private static void EnsureHighPrecisionTimer(bool enable)
-    {
-        try
-        {
-            if (enable && !_timePeriodActive)
-            {
-                TimeBeginPeriod(1);
-                _timePeriodActive = true;
-            }
-            else if (!enable && _timePeriodActive)
-            {
-                TimeEndPeriod(1);
-                _timePeriodActive = false;
-            }
-        }
-        catch { }
-    }
-
     private static void OnMotionRendering(object? sender, EventArgs e)
     {
         long nowTicks = Stopwatch.GetTimestamp();
 
-        // ── Step gate: one step per render pass (bounded) ─────────────────
-        // Earlier revisions gated at refresh×0.83 (≈13.8ms), but the pump
-        // fires ~7ms apart during bursts, so the gate + timer rounded the
-        // ACHIEVED gap up to 16.7–17.9ms median with tails past 31ms. Against
-        // the 16.67ms present grid that meant roughly a third of presents got
-        // NO new offset (frozen frame) while others got two — a periodic beat
-        // that reads as low/weak fps even though vsync itself is fine (60Hz
-        // panel, confirmed via EnumDisplaySettings). Aiming anywhere else just
-        // moves the beat (p/c̄ must be an integer for a constant per-present
-        // step count), so the robust fix is the smallest practical gap: step
-        // on every render pass, which bounds the temporal error of whatever is
-        // on screen to one pump interval (~7ms) — every present then shows an
-        // offset no older than that, so motion never stalls. Rate stays bounded
-        // by MinStepGapMs + render duration; StepState integrates REAL elapsed
-        // dt, so a higher tick rate changes no motion kinematics.
+        // Step on every render pass; no vsync frame skipping.
+        // StepState integrates REAL elapsed dt, so high-refresh displays get
+        // matching offset updates. Only sub-MicroPixelEpsilon changes are held
+        // back in ApplyOffset until they accumulate or motion settles.
         double elapsedMs = _lastMotionStepTicks != 0L
             ? (nowTicks - _lastMotionStepTicks) * 1000.0 / Stopwatch.Frequency
             : 0.0;
@@ -524,7 +485,6 @@ public static class SmoothScrollHelper
                 : _achievedGapMs + 0.3 * (elapsedMs - _achievedGapMs);
         }
         _lastMotionStepTicks = nowTicks;
-        _paceTimer?.Stop();
 
         bool anyActive = false;
 
@@ -545,7 +505,6 @@ public static class SmoothScrollHelper
                 _motionRenderingActive = false;
                 CompositionTarget.Rendering -= OnMotionRendering;
             }
-            EnsureHighPrecisionTimer(false);
         }
     }
 
@@ -581,7 +540,7 @@ public static class SmoothScrollHelper
         double dist = s.Target - s.Position;
         bool arrived;
 
-        if (Math.Abs(dist) <= 0.4)
+        if (Math.Abs(dist) <= 0.25)
         {
             s.Position = s.Target;
             s.Velocity = 0.0;
@@ -598,7 +557,7 @@ public static class SmoothScrollHelper
             if (Math.Abs(step) > MaxFrameStepPx)
                 step = Math.Sign(step) * MaxFrameStepPx;
 
-            if (absDist <= 0.5 || Math.Abs(step) < 0.15)
+            if (absDist <= 0.25 || Math.Abs(step) < 0.25)
             {
                 s.Position = s.Target;
                 s.Velocity = 0.0;
@@ -715,6 +674,7 @@ public static class SmoothScrollHelper
 
         var sv = FindDragTarget(src);
         if (sv == null) return;
+
         EnsureOptimized(sv);
 
         if (!_states.TryGetValue(sv, out var st))
@@ -847,9 +807,9 @@ public static class SmoothScrollHelper
     }
 
     // End-of-motion cleanup when nothing is left to animate: drop the
-    // layout/scroll gates and unsubscribe the render pump + high-precision
-    // timer so a hard-stopped drag can't leave them latched (the pump's own
-    // settle path does the same, but only if a render pass still fires).
+    // layout/scroll gates and unsubscribe the render pump so a hard-stopped
+    // drag can't leave it latched (the pump's own settle path does the same,
+    // but only if a render pass still fires).
     private static void StopMotionPumpIfIdle()
     {
         foreach (var kv in _states)
@@ -861,8 +821,6 @@ public static class SmoothScrollHelper
             _motionRenderingActive = false;
             CompositionTarget.Rendering -= OnMotionRendering;
         }
-        _paceTimer?.Stop();
-        EnsureHighPrecisionTimer(false);
     }
 
     // First visible vertical-scrollable ScrollViewer above the hit point,

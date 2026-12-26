@@ -450,8 +450,32 @@ public sealed class ImagePipelineTests : IDisposable
             }
 
             start.Set();
-            // Give every caller the chance to reach the flight before it finishes.
-            await Task.Delay(15);
+            // Deterministically wait until all 48 callers have joined the active Flight in _flights
+            // before releasing the shared factory gate.
+            var flightsField = typeof(SingleFlightCoordinator<string>)
+                .GetField("_flights", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var flights = (System.Collections.IDictionary)flightsField.GetValue(singleFlight)!;
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                var flightObj = flights["shared-key"];
+                if (flightObj != null)
+                {
+                    var waiterField = flightObj.GetType()
+                        .GetField("_waiterCount", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var gateField = flightObj.GetType()
+                        .GetField("_gate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var gate = gateField.GetValue(flightObj)!;
+                    int count;
+                    lock (gate)
+                    {
+                        count = (int)waiterField.GetValue(flightObj)!;
+                    }
+                    if (count >= callers && Volatile.Read(ref executions) >= 1)
+                        break;
+                }
+                await Task.Delay(5);
+            }
             release.SetResult();
 
             var results = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));

@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Extensions.Logging;
 using MusicPlayer.Database;
@@ -41,7 +42,7 @@ public sealed class ImageLoadingCoordinator : IDisposable
 
         string baseArtCache = AppPaths.AlbumArtCachePath;
         _albumArtDiskCache = new ImageDiskCache(baseArtCache, logger);
-        _memoryCache = new ImageMemoryCache(64 * 1024 * 1024); // 64 MB
+        _memoryCache = new ImageMemoryCache(128 * 1024 * 1024); // 128 MB: keeps 512+ 64×64 track thumbnails resident
         _scheduler = new ImageLoadScheduler(logger);
 
         _albumArtProvider = new AlbumArtProvider(
@@ -128,10 +129,19 @@ public sealed class ImageLoadingCoordinator : IDisposable
         string? path,
         ImageQuality quality,
         ImagePriority priority,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool embeddedOnly = false,
+        int decodePixelWidth = 0)
     {
         if (_disposed) return Task.FromResult<ImageSource?>(null);
-        return _albumArtProvider.GetOrLoadAlbumArtAsync(track, path, quality, priority, cancellationToken);
+        return _albumArtProvider.GetOrLoadAlbumArtAsync(
+            track, path, quality, priority, cancellationToken, embeddedOnly, decodePixelWidth);
+    }
+
+    public ImageSource? TryGetEmbeddedTrackArt(MusicTrack? track, ImageQuality quality, int decodePixelWidth)
+    {
+        if (_disposed) return null;
+        return _albumArtProvider.TryGetEmbeddedOnlyFromMemory(track, quality, decodePixelWidth);
     }
 
     public Task<string?> GetCachedArtFilePathAsync(
@@ -147,6 +157,12 @@ public sealed class ImageLoadingCoordinator : IDisposable
     {
         return _artistImageProvider.TryGetFromMemory(artist, isHighRes);
     }
+
+    public BitmapSource? TryGetPermanentArtistArtwork(string artist)
+        => _artistImageProvider.TryGetPermanentArtistArtwork(artist);
+
+    public void RememberArtistArtwork(string artist, ImageSource? image)
+        => _artistImageProvider.RememberArtistArtwork(artist, image);
 
     public Task<ImageSource?> LoadArtistImageAsync(
         string artist,

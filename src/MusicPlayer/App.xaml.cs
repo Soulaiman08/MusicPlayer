@@ -23,9 +23,12 @@ namespace MusicPlayer;
 
 public partial class App : Application
 {
+    private static string StartupErrorLogPath => System.IO.Path.Combine(AppContext.BaseDirectory, "startup_error.log");
+
     public static IServiceProvider? ServiceProvider { get; private set; }
     private MusicPlayerServiceHost? _serviceHost;
     private MainViewModel? _mainViewModel;
+    private bool _startupInProgress = true;
     private Mutex? _singleInstanceMutex;
     private readonly CancellationTokenSource _wallpaperPreloadCts = new();
     private Task? _wallpaperPreloadTask;
@@ -132,8 +135,10 @@ public partial class App : Application
         }
         catch { }
 
-        // Enable WPF dirty-rectangle optimization by default so WPF only redraws changed regions
-        // rather than compositing the entire window back-buffer on every tick.
+        // Keep WPF's dirty-rectangle partial presentation enabled by default.
+        // With Windows-owned caption buttons there is no DComp titlebar surface
+        // to desync, so full-window repaints are pure overhead during resize.
+        // The opt-out switch remains available for GPU-driver workarounds.
         bool disableDirtyRectangles =
             string.Equals(
                 Environment.GetEnvironmentVariable("MUSICPLAYER_DISABLE_DIRTY_RECTANGLES"),
@@ -186,7 +191,10 @@ public partial class App : Application
         // diagnostic — always record type + stack, and do NOT auto-handle by default.
         DispatcherUnhandledException += (_, args) =>
         {
+            LogStartupException("DispatcherUnhandledException", args.Exception);
             LogHelper.LogError("DispatcherUnhandledException", args.Exception);
+            if (_startupInProgress)
+                MessageBox.Show(args.Exception.ToString(), "Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
         };
 
         TaskScheduler.UnobservedTaskException += (_, args) =>
@@ -198,8 +206,34 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
             if (args.ExceptionObject is Exception ex)
+            {
+                LogStartupException("AppDomainUnhandledException", ex);
                 LogHelper.LogError("AppDomainUnhandledException", ex);
+            }
         };
+    }
+
+    private static void LogStartupException(string source, Exception exception)
+    {
+        string entry = $"[{DateTimeOffset.Now:O}] {source}{Environment.NewLine}{exception}{Environment.NewLine}{Environment.NewLine}";
+        try
+        {
+            File.AppendAllText(StartupErrorLogPath, entry);
+        }
+        catch (Exception fileException)
+        {
+            System.Diagnostics.Trace.WriteLine(entry);
+            System.Diagnostics.Trace.WriteLine($"Could not write {StartupErrorLogPath}: {fileException}");
+            try
+            {
+                LogHelper.LogError($"Could not write startup error log: {source}",
+                    new AggregateException(exception, fileException));
+            }
+            catch (Exception fallbackException)
+            {
+                System.Diagnostics.Trace.WriteLine(fallbackException);
+            }
+        }
     }
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -212,15 +246,26 @@ public partial class App : Application
             return;
         }
 
-        AppPaths.EnsureDirectories();
         ShutdownMode = ShutdownMode.OnMainWindowClose;
         SessionEnding += (_, _) => { Shutdown(); };
 
-        var persisted = ReadPersistedWindowBounds();
-        var mainWindow = new MainWindow();
-        mainWindow.ApplyPersistedWindowState(persisted.W, persisted.H, persisted.X, persisted.Y, persisted.Maximized);
-        Application.Current.MainWindow = mainWindow;
-        mainWindow.Show();
+        MainWindow mainWindow;
+        try
+        {
+            AppPaths.EnsureDirectories();
+            var persisted = ReadPersistedWindowBounds();
+            mainWindow = new MainWindow();
+            mainWindow.ApplyPersistedWindowState(persisted.W, persisted.H, persisted.X, persisted.Y, persisted.Maximized);
+            Application.Current.MainWindow = mainWindow;
+        }
+        catch (Exception ex)
+        {
+            LogStartupException("MainWindow initialization failed", ex);
+            _startupInProgress = false;
+            MessageBox.Show(ex.ToString(), "Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown();
+            return;
+        }
 
         try
         {
@@ -228,18 +273,15 @@ public partial class App : Application
             var refreshHz = 0.0;
             try
             {
-                var hwnd = new System.Windows.Interop.WindowInteropHelper(mainWindow).Handle;
-                var monitorInfo = new MONITORINFO();
-                monitorInfo.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(MONITORINFO));
-                if (System.Windows.Interop.HwndSource.FromHwnd(hwnd).CompositionTarget != null && MonitorFromWindow(hwnd, 2) != IntPtr.Zero)
-                {
-                }
                 var devmode = new DEVMODE();
                 devmode.dmSize = (ushort)System.Runtime.InteropServices.Marshal.SizeOf(typeof(DEVMODE));
                 if (EnumDisplaySettings(null, -1, ref devmode))
                     refreshHz = devmode.dmDisplayFrequency;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogStartupException("Monitor refresh-rate diagnostics failed", ex);
+            }
 
             // Inform the scroll engine of the real refresh rate so the
             // DispatcherTimer interval matches the monitor's vsync period.
@@ -262,7 +304,10 @@ public partial class App : Application
                     dd.cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(DISPLAY_DEVICE));
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogStartupException("Display adapter diagnostics failed", ex);
+            }
 
             var hwndRenderMode = "unknown";
             if (Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST") == "1")
@@ -363,7 +408,10 @@ public partial class App : Application
                 LogHelper.LogInfo($"RenderCapability.Tier = {tierValue} (2 = GPU hardware, <2 = software), MonitorHz = {(int)refreshHz}, RenderMode = {RenderOptions.ProcessRenderMode}, Adapter = {adapterName}");
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogStartupException("Startup rendering diagnostics failed", ex);
+        }
 
         try
         {
@@ -399,22 +447,38 @@ public partial class App : Application
                 provider.GetRequiredService<SystemTrayService>();
                 provider.GetRequiredService<SettingsService>();
 
-                // Pre-warm the audio analyzer's singleton (its constructor starts a
-                // Timer thread). Creating it here on a background thread during startup
-                // avoids paying the one-time cost on the UI thread when the visualizer
-                // row is first reached (the "first click after launch" freeze).
-                try { _ = AudioAnalyzer.Instance; } catch { }
-
                 // Pre-warm album-art image decoding (PNG/thumbnail pipeline) on a
                 // background thread so the first row that needs an album cover does not
                 // pay the one-time image-decoder init on the UI thread at first play.
                 try { provider.GetRequiredService<AlbumArtLoader>().GetDefaultAlbumArt(); } catch { }
+            });
 
-                // Pre-decode the selected wallpaper so the first background paint can
-                // reuse the cache instead of paying the full JPEG decode on the UI path.
+            AlbumArtLoader.Instance = ServiceProvider!.GetRequiredService<AlbumArtLoader>();
+
+            // Step 3: Create ViewModel and set DataContext
+            var vm = ServiceProvider!.GetRequiredService<MainViewModel>();
+            _mainViewModel = vm;
+            mainWindow.DataContext = vm;
+
+            // Apply the bound visual state before showing the window so overlays
+            // whose default VM values are false never flash open during startup.
+            mainWindow.LoadContent();
+            mainWindow.ShowInTaskbar = true;
+            mainWindow.Show();
+            mainWindow.Activate();
+
+            // Optional one-time prewarms (audio analyzer ctor/Timer thread,
+            // wallpaper JPEG decode, TagLib native boot + first full-art
+            // decode) run fire-and-forget AFTER the window is shown, so they
+            // never delay the first frame. They still complete during the
+            // InitializeAsync loading period, ahead of first user interaction.
+            _ = Task.Run(() =>
+            {
+                try { _ = AudioAnalyzer.Instance; } catch { }
+
                 try
                 {
-                    var db = provider.GetRequiredService<DatabaseService>();
+                    var db = ServiceProvider!.GetRequiredService<DatabaseService>();
                     string saved = db.GetSetting("app_wallpaper", "");
                     var entry = MusicPlayer.Models.WallpaperCatalog.Resolve(saved);
                     string? uri = entry != null ? entry.ResourceUri
@@ -431,14 +495,9 @@ public partial class App : Application
                     LogHelper.LogError("App startup: wallpaper preload failed", ex);
                 }
 
-                // Pre-warm TagLib's first native parse + the full-quality art decode on
-                // a background thread. Both are one-time per process and are otherwise
-                // paid synchronously ON the UI thread at the very first track click
-                // (the "first click" freeze): TagLib.System.IO.File.Create lazily boots its native
-                // tag registry and the full cover decode is a heavy first decode.
                 try
                 {
-                    var db = provider.GetRequiredService<DatabaseService>();
+                    var db = ServiceProvider!.GetRequiredService<DatabaseService>();
                     var dbTracks = db.GetAllTracks();
                     if (dbTracks != null)
                     {
@@ -446,23 +505,13 @@ public partial class App : Application
                         {
                             if (t == null || string.IsNullOrEmpty(t.FilePath) || !File.Exists(t.FilePath))
                                 continue;
-                            provider.GetRequiredService<AlbumArtLoader>().LoadFullAlbumArt(t);
+                            ServiceProvider!.GetRequiredService<AlbumArtLoader>().LoadFullAlbumArt(t);
                             break;
                         }
                     }
                 }
                 catch { }
             });
-
-            AlbumArtLoader.Instance = ServiceProvider!.GetRequiredService<AlbumArtLoader>();
-
-            // Step 3: Create ViewModel and set DataContext
-            var vm = ServiceProvider!.GetRequiredService<MainViewModel>();
-            _mainViewModel = vm;
-            mainWindow.DataContext = vm;
-
-            // Step 4: Show content grid behind loading overlay (so layout starts while overlay covers it)
-            mainWindow.LoadContent();
 
             // Step 5: Load all core data on background thread (loading overlay stays visible)
             await vm.InitializeAsync(status =>
@@ -476,10 +525,14 @@ public partial class App : Application
             // Step 6: Initialize tray/integration services
             var hwnd = new System.Windows.Interop.WindowInteropHelper(mainWindow).Handle;
             mainWindow.InitializeServices(hwnd);
+
+            _startupInProgress = false;
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Startup failed: {ex.Message}", "Music Player", MessageBoxButton.OK, MessageBoxImage.Error);
+            LogStartupException("Startup failed", ex);
+            _startupInProgress = false;
+            MessageBox.Show(ex.ToString(), "Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
         }
 

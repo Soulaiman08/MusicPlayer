@@ -88,7 +88,7 @@ public class QueueDragVisual : ContentControl
         {
             var img = new Image
             {
-                Stretch = Stretch.UniformToFill,
+                Stretch = Stretch.Fill,
                 Source = (ImageSource)new AlbumArtConverter().Convert(track, typeof(ImageSource), null!, null!)
             };
             artBorder.Child = img;

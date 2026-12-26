@@ -205,6 +205,25 @@ public class StringNullOrEmptyToVisibilityConverter : IValueConverter
 // EqualityToVisibilityConverter — Visible when value.ToString() == parameter
 // usage: Visibility="{Binding CurrentView, Converter={StaticResource EqualityToVisibilityConverter}, ConverterParameter=songs}"
 // ─────────────────────────────────────────────────────────────────────────────
+// ReverseConcealOpacityConverter - 0.0 when the card's album key matches
+// the active reverse-conceal key (destination artwork of an in-flight
+// reverse hero), else 1.0. Binding-driven: evaluated before first render.
+public class ReverseConcealOpacityConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values == null || values.Length < 3) return 1.0;
+        string key = values[2]?.ToString() ?? string.Empty;
+        if (key.Length == 0) return 1.0;
+        string album = values[0]?.ToString() ?? string.Empty;
+        string artist = values[1]?.ToString() ?? string.Empty;
+        return string.Equals(album + "\u001f" + artist, key, StringComparison.Ordinal) ? 0.0 : 1.0;
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
 public class EqualityToVisibilityConverter : IValueConverter
 {
     public object Convert(object? value, Type targetType, object parameter, CultureInfo culture)
@@ -380,8 +399,9 @@ public class DateAddedShortConverter : IValueConverter
 {
     public object Convert(object? value, Type targetType, object parameter, CultureInfo culture)
     {
-        if (value is long ticks && ticks > 0)
+        if (value is long ticks && ticks != 0)
         {
+            // Negative epochs are valid (files dated before 1970).
             var date = DateTimeOffset.FromUnixTimeSeconds(ticks).LocalDateTime;
             return date.ToString("MM-dd");
         }
@@ -499,11 +519,16 @@ public class ArtistImageConverter : IValueConverter
 
     private object ConvertCore(object? value, Type targetType, object parameter, CultureInfo culture)
     {
-        if (value is not string artistName || string.IsNullOrWhiteSpace(artistName))
-            return DefaultArtistImage ?? string.Empty as object;
-
         var paramStr = parameter as string ?? "";
-        bool isHighRes = paramStr.Equals("full", StringComparison.OrdinalIgnoreCase) ||
+        // "full-null": hi-res lookup, but return null (NOT the pre-rendered
+        // default bitmap) when no real artwork exists, so callers can render
+        // their own identical XAML placeholder instead of a mismatched asset.
+        bool nullIfMissing = paramStr.Equals("full-null", StringComparison.OrdinalIgnoreCase);
+
+        if (value is not string artistName || string.IsNullOrWhiteSpace(artistName))
+            return nullIfMissing ? null : DefaultArtistImage ?? string.Empty as object;
+
+        bool isHighRes = nullIfMissing || paramStr.Equals("full", StringComparison.OrdinalIgnoreCase) ||
                          paramStr.Equals("detail", StringComparison.OrdinalIgnoreCase);
 
         if (isHighRes && HighResCache.TryGetValue(artistName, out var cachedHighRes))
@@ -564,7 +589,7 @@ public class ArtistImageConverter : IValueConverter
             }
         }
 
-        return DefaultArtistImage ?? string.Empty as object;
+        return nullIfMissing ? null : DefaultArtistImage ?? string.Empty as object;
     }
     public object ConvertBack(object? value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
@@ -606,6 +631,28 @@ public class HalfConverter : IValueConverter
         => throw new NotImplementedException();
 }
 
+/// <summary>
+/// Circle-icon ratio: 0.38 x diameter (matches the Artist Detail header's
+/// person-silhouette proportion ~38% of the circle) so grid cards and the
+/// detail header share the exact icon-to-circle ratio during hero flights.
+/// </summary>
+public class CircleIconRatioConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is null || value == DependencyProperty.UnsetValue) return 0.0;
+        try
+        {
+            double v = System.Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            return double.IsFinite(v) ? Math.Max(0.0, v * 0.38) : 0.0;
+        }
+        catch { return 0.0; }
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => Binding.DoNothing;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // CircleClipConverter — square item width → one shared, frozen circular clip.
 //
@@ -638,6 +685,23 @@ public class CircleClipConverter : IValueConverter
     }
 
     public object ConvertBack(object? value, Type targetType, object parameter, CultureInfo culture)
+        => throw new NotImplementedException();
+}
+
+// DiameterToCornerRadiusConverter — square item width → CornerRadius(w/2).
+// Lets a Border draw circular artwork purely from its rounded background
+// fill (Border backgrounds are clipped to CornerRadius natively), with no
+// EllipseGeometry Clip and no per-element SizeChanged clip maintenance.
+public class DiameterToCornerRadiusConverter : IValueConverter
+{
+    public object? Convert(object? value, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (value is not double width || !double.IsFinite(width) || width <= 0)
+            return new CornerRadius(0);
+        return new CornerRadius(width / 2.0);
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
 }
 
@@ -703,20 +767,23 @@ public class ThemeColumnsConverter : IValueConverter
         => throw new NotImplementedException();
 }
 
-public class VolumeToGeometryConverter : IValueConverter
+// Home PLAYLISTS cards stay at their compact preferred width (215) with a fixed
+// 14px gap; only when the container becomes narrower than one compact card does
+// the width clamp to (containerWidth - totalGaps) / visibleCount so cards shrink
+// proportionally instead of overflowing, while the 14px gap never changes.
+public class CompactCardWidthConverter : IValueConverter
 {
-    public object? Convert(object? value, Type targetType, object parameter, CultureInfo culture)
+    private const double PreferredWidth = 215;
+    private const double Gap = 14;
+
+    public object Convert(object? value, Type targetType, object parameter, CultureInfo culture)
     {
-        float v = 0;
-        if (value is float f) v = f;
-        else if (value is double d) v = (float)d;
-        else if (value is int i) v = i;
-        else if (value is string s && float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var p)) v = p;
-        else if (value != null && float.TryParse(value.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var pp)) v = pp;
-        if (v > 0 && v <= 1.5f) v *= 100f; // handle 0-1 range
-        string key = v <= 0.5f ? "Icon.VolumeMute" : v < 33 ? "Icon.VolumeLow" : v < 66 ? "Icon.VolumeMedium" : "Icon.VolumeHigh";
-        try { return Application.Current?.TryFindResource(key) as Geometry ?? Application.Current?.TryFindResource("Icon.Volume") as Geometry; } catch { return null; }
+        if (value is not double width || !double.IsFinite(width) || width < 100) return PreferredWidth;
+        int visibleCount = Math.Max(1, (int)((width + Gap) / (PreferredWidth + Gap)));
+        double fittedWidth = (width - (visibleCount - 1) * Gap) / visibleCount;
+        return Math.Min(PreferredWidth, Math.Max(1, fittedWidth));
     }
+
     public object ConvertBack(object? value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
 }
@@ -762,9 +829,10 @@ public class AlbumCoverArtConverter : IMultiValueConverter
 }
 public class RoundedClipConverter : IMultiValueConverter
 {
-    // Fallback keeps the image fully visible (no clipping) when layout size
-    // isn't known yet, avoiding a momentary square-corner glitch.
-    private static readonly Rect FallbackRect = new(double.NaN, double.NaN, double.NaN, double.NaN);
+    // Cache frozen RectangleGeometry instances by quantized (w, h, r) so fixed-size
+    // cards/thumbnails never reallocate and resize frames hit zero-alloc on repeat/converged sizes.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int W, int H, int R), RectangleGeometry> _geomCache = new();
+    private const int MaxGeomCacheEntries = 512;
 
     public object? Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
     {
@@ -785,8 +853,17 @@ public class RoundedClipConverter : IMultiValueConverter
             var h = ToFinite(values[1]);
             if (w > 0 && h > 0)
             {
-                var geom = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
-                geom.Freeze();
+                int qw = (int)Math.Round(w * 2.0);
+                int qh = (int)Math.Round(h * 2.0);
+                int qr = (int)Math.Round(r * 2.0);
+                var key = (qw, qh, qr);
+                if (!_geomCache.TryGetValue(key, out var geom))
+                {
+                    geom = new RectangleGeometry(new Rect(0, 0, qw * 0.5, qh * 0.5), qr * 0.5, qr * 0.5);
+                    geom.Freeze();
+                    if (_geomCache.Count < MaxGeomCacheEntries)
+                        _geomCache.TryAdd(key, geom);
+                }
                 MusicPlayer.Diagnostics.SidebarPerfProbe.EndClipConvert(probeStart);
                 return geom;
             }
@@ -1207,4 +1284,178 @@ public class ProgressToScaleConverter : IValueConverter
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
+}
+
+/// <summary>
+/// Bipolar (center-origin) fill height for vertical sliders: given
+/// (value, minimum, maximum, half-container height) returns the pixel height
+/// of the accent segment between the midpoint and the thumb - 0 at the
+/// midpoint, growing upward for values above it and downward below it.
+/// ConverterParameter selects the half: "Upper" (value &gt; mid) or "Lower".
+/// </summary>
+public class BipolarFillHeightConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        // Crash-proof: template-init MultiBinding can deliver UnsetValue/null
+        // or not-yet-arranged heights; never throw, never return NaN/negative.
+        if (values == null || values.Length < 4) return 0.0;
+        if (!TryFinite(values[0], out double value) || !TryFinite(values[1], out double min)
+            || !TryFinite(values[2], out double max) || !TryFinite(values[3], out double halfHeight))
+            return 0.0;
+        if (max <= min || halfHeight <= 0) return 0.0;
+
+        double mid = (min + max) / 2.0;
+        bool upper = string.Equals(parameter?.ToString(), "Upper", StringComparison.OrdinalIgnoreCase);
+        double result;
+        if (upper)
+        {
+            if (value <= mid || max <= mid) return 0.0;
+            result = halfHeight * (value - mid) / (max - mid);
+        }
+        else
+        {
+            if (value >= mid || mid <= min) return 0.0;
+            result = halfHeight * (mid - value) / (mid - min);
+        }
+        result = Math.Max(0.0, Math.Min(halfHeight, result));
+        return double.IsFinite(result) ? result : 0.0;
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
+        => targetTypes.Select(_ => (object)Binding.DoNothing).ToArray();
+
+    private static bool TryFinite(object? value, out double result)
+    {
+        result = 0;
+        if (value is null || value == DependencyProperty.UnsetValue) return false;
+        try { result = System.Convert.ToDouble(value, CultureInfo.InvariantCulture); }
+        catch { return false; }
+        return double.IsFinite(result);
+    }
+}
+
+/// <summary>
+/// EQ bipolar fill scale (render-only, never layout): inputs are
+/// (Value, Minimum, Maximum) from the templated slider - NO ActualHeight -
+/// plus the track total height via ConverterParameter (e.g. "140").
+/// Exact thumb-center geometry with a 28px thumb (inset 14):
+///   t = clamp((v-min)/(max-min)); usable = total-28; yThumb = 14+(1-t)*usable;
+///   yZero = total/2; UpperScale = clamp((yZero-yThumb)/(total/2)) for v&gt;mid.
+/// The rendered fill therefore stops at the exact thumb center - never past it.
+/// </summary>
+public class EqPositiveScaleConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object? parameter, CultureInfo culture)
+        => BipolarScale(values, parameter, upper: true);
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object? parameter, CultureInfo culture)
+        => targetTypes.Select(_ => (object)Binding.DoNothing).ToArray();
+
+    internal static double BipolarScale(object[]? values, object? parameter, bool upper)
+    {
+        if (values == null || values.Length < 3) return 0.0;
+        if (!TryEqFinite(values[0], out double v) || !TryEqFinite(values[1], out double min)
+            || !TryEqFinite(values[2], out double max))
+            return 0.0;
+        double total = 140.0;
+        if (parameter != null)
+        {
+            try { total = System.Convert.ToDouble(parameter, CultureInfo.InvariantCulture); } catch { total = 140.0; }
+        }
+        if (!double.IsFinite(total) || total <= 28.0 || max <= min) return 0.0;
+
+        double t = Math.Clamp((v - min) / (max - min), 0.0, 1.0);
+        double usable = total - 28.0;
+        double yThumb = 14.0 + (1.0 - t) * usable;
+        double yZero = total / 2.0;
+        double half = total / 2.0;
+        double scale = upper ? (yZero - yThumb) / half : (yThumb - yZero) / half;
+        scale = Math.Clamp(scale, 0.0, 1.0);
+        return double.IsFinite(scale) ? scale : 0.0;
+    }
+
+    internal static bool TryEqFinite(object? value, out double result)
+    {
+        result = 0;
+        if (value is null || value == DependencyProperty.UnsetValue) return false;
+        try { result = System.Convert.ToDouble(value, CultureInfo.InvariantCulture); }
+        catch { return false; }
+        return double.IsFinite(result);
+    }
+}
+
+/// <summary>EQ bipolar fill scale (render-only): lower half, mirrored.</summary>
+public class EqNegativeScaleConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object? parameter, CultureInfo culture)
+        => EqPositiveScaleConverter.BipolarScale(values, parameter, upper: false);
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object? parameter, CultureInfo culture)
+        => targetTypes.Select(_ => (object)Binding.DoNothing).ToArray();
+}
+
+/// <summary>Enum &lt;-&gt; integer index (e.g. ReverbPreset enum bound to ComboBox.SelectedIndex).</summary>
+public class EnumToIndexConverter : IValueConverter
+{
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => value is Enum e ? System.Convert.ToInt32(e, CultureInfo.InvariantCulture) : 0;
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (targetType.IsEnum && value is int i && Enum.IsDefined(targetType, i))
+            return Enum.ToObject(targetType, i);
+        return Binding.DoNothing;
+    }
+}
+
+/// <summary>Normalized speed/pitch mapping: slider t in [-1,1] &lt;-&gt; multiplier v in [0.5,2.0],
+/// with t=0 exactly at v=1.00 (geometric midpoint). Piecewise: below center scales by 0.5, above by 1.0.</summary>
+public class NormalizedSpeedPitchConverter : IValueConverter
+{
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is not double v || !double.IsFinite(v)) return 0.0;
+        if (Math.Abs(v - 1.0) < 0.001) return 0.0;
+        double t = v < 1.0 ? (v - 1.0) / 0.5 : (v - 1.0) / 1.0;
+        return Math.Clamp(t, -1.0, 1.0);
+    }
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is not double t || !double.IsFinite(t)) return 1.0;
+        if (Math.Abs(t) < 0.0001) return 1.0;
+        double v = t < 0 ? 1.0 + t * 0.5 : 1.0 + t * 1.0;
+        return Math.Round(Math.Clamp(v, 0.5, 2.0), 2);
+    }
+}
+
+/// <summary>Horizontal bipolar fill (right of anchor): fraction of the positive half-range.</summary>
+public class BipolarRightScaleConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (values.Length < 3 || values[0] is not double v || values[1] is not double min || values[2] is not double max
+            || !double.IsFinite(v) || !double.IsFinite(min) || !double.IsFinite(max) || max <= min) return 0.0;
+        double mid = (min + max) / 2.0;
+        return v <= mid ? 0.0 : Math.Clamp((v - mid) / (max - mid), 0, 1);
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object? parameter, CultureInfo culture)
+        => targetTypes.Select(_ => (object)Binding.DoNothing).ToArray();
+}
+
+/// <summary>Horizontal bipolar fill (left of anchor): fraction of the negative half-range.</summary>
+public class BipolarLeftScaleConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (values.Length < 3 || values[0] is not double v || values[1] is not double min || values[2] is not double max
+            || !double.IsFinite(v) || !double.IsFinite(min) || !double.IsFinite(max) || max <= min) return 0.0;
+        double mid = (min + max) / 2.0;
+        return v >= mid ? 0.0 : Math.Clamp((mid - v) / (mid - min), 0, 1);
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object? parameter, CultureInfo culture)
+        => targetTypes.Select(_ => (object)Binding.DoNothing).ToArray();
 }

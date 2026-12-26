@@ -16,6 +16,7 @@ public sealed class WindowsIntegrationService : IDisposable
     private readonly ILogger<WindowsIntegrationService>? _logger;
     private nint _hwnd;
     private bool _disposed;
+    private bool _windowHandleInitialized;
     private Dispatcher? _dispatcher;
     private SystemMediaTransportControls? _smtc;
     private Func<(TimeSpan position, TimeSpan duration)?>? _timelineProvider;
@@ -38,7 +39,6 @@ public sealed class WindowsIntegrationService : IDisposable
     private const uint LLKHF_INJECTED = 0x00000010;
 
     private nint _hookHandle;
-    private LowLevelKeyboardProc? _hookProc;
     private long _hookHandledAtMs;
     private uint _hookHandledVk;
     private const int _hookRepeatGraceMs = 250;
@@ -68,6 +68,8 @@ public sealed class WindowsIntegrationService : IDisposable
     private static extern nint GetForegroundWindow();
 
     private delegate nint LowLevelKeyboardProc(int nCode, nint wParam, nint lParam);
+    private static readonly LowLevelKeyboardProc HookCallback = LowLevelKeyboardProcCallback;
+    private static WindowsIntegrationService? _hookOwner;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct KBDLLHOOKSTRUCT
@@ -95,6 +97,13 @@ public sealed class WindowsIntegrationService : IDisposable
 
     public void SetWindowHandle(nint hwnd)
     {
+        if (_windowHandleInitialized)
+        {
+            if (_hwnd == hwnd) return;
+            throw new InvalidOperationException("Windows integration is already initialized for a different window.");
+        }
+
+        _windowHandleInitialized = true;
         _hwnd = hwnd;
         try { _dispatcher = Dispatcher.CurrentDispatcher; } catch { }
 
@@ -116,12 +125,24 @@ public sealed class WindowsIntegrationService : IDisposable
         // key through untouched so SMTC (and the native overlay card) keeps working.
         try
         {
-            _hookProc = LowLevelKeyboardProcCallback;
-            _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, GetModuleHandle(null), 0);
-            if (_hookHandle == IntPtr.Zero)
-                LogHelper.LogInfo($"[Hook] install failed lastErr={Marshal.GetLastWin32Error()}");
-            else
-                LogHelper.LogInfo("[Hook] keyboard hook installed (media keys work when minimized)");
+            var existingOwner = Interlocked.CompareExchange(ref _hookOwner, this, null);
+            if (existingOwner is null)
+            {
+                _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, HookCallback, GetModuleHandle(null), 0);
+                if (_hookHandle == IntPtr.Zero)
+                {
+                    Interlocked.CompareExchange(ref _hookOwner, null, this);
+                    LogHelper.LogInfo($"[Hook] install failed lastErr={Marshal.GetLastWin32Error()}");
+                }
+                else
+                {
+                    LogHelper.LogInfo("[Hook] keyboard hook installed (media keys work when minimized)");
+                }
+            }
+            else if (!ReferenceEquals(existingOwner, this))
+            {
+                _logger?.LogWarning("[Hook] another WindowsIntegrationService already owns the keyboard hook");
+            }
         }
         catch (Exception ex)
         {
@@ -133,8 +154,19 @@ public sealed class WindowsIntegrationService : IDisposable
         _logger?.LogInformation("Global media hotkeys registered");
     }
 
-    private nint LowLevelKeyboardProcCallback(int nCode, nint wParam, nint lParam)
+    private static nint LowLevelKeyboardProcCallback(int nCode, nint wParam, nint lParam)
     {
+        var owner = Volatile.Read(ref _hookOwner);
+        return owner is null
+            ? CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam)
+            : owner.HandleLowLevelKeyboardProc(nCode, wParam, lParam);
+    }
+
+    private nint HandleLowLevelKeyboardProc(int nCode, nint wParam, nint lParam)
+    {
+        if (_disposed)
+            return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+
         if (nCode == HC_ACTION && wParam == WM_KEYDOWN)
         {
             try
@@ -484,11 +516,12 @@ public sealed class WindowsIntegrationService : IDisposable
             UnregisterHotKey(_hwnd, HOTKEY_F_NEXT);
         }
 
-        if (_hookHandle != IntPtr.Zero)
+        nint hookHandle = _hookHandle;
+        _hookHandle = IntPtr.Zero;
+        bool hookRemoved = hookHandle == IntPtr.Zero || UnhookWindowsHookEx(hookHandle);
+        if (hookRemoved)
         {
-            UnhookWindowsHookEx(_hookHandle);
-            _hookHandle = IntPtr.Zero;
-            _hookProc = null;
+            Interlocked.CompareExchange(ref _hookOwner, null, this);
         }
 
         try { _delayedToggleTimer?.Stop(); } catch { }

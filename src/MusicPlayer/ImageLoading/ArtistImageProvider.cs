@@ -22,6 +22,7 @@ public sealed class ArtistImageProvider : IDisposable
     private readonly ImageLoadScheduler _scheduler;
     private readonly SingleFlightCoordinator<string> _singleFlightPath = new();
     private readonly SingleFlightCoordinator<ImageSource> _singleFlightSource = new();
+    private readonly ConcurrentDictionary<string, BitmapSource> _artistArtworkCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
     private bool _disposed;
 
@@ -97,17 +98,43 @@ public sealed class ArtistImageProvider : IDisposable
         return null;
     }
 
+    public BitmapSource? TryGetPermanentArtistArtwork(string artist)
+    {
+        if (IsInvalidArtistName(artist)) return null;
+        string key = NormalizeKey(artist);
+        return !string.IsNullOrEmpty(key) && _artistArtworkCache.TryGetValue(key, out var cached)
+            ? cached
+            : null;
+    }
+
+    public void RememberArtistArtwork(string artist, ImageSource? image)
+    {
+        if (IsInvalidArtistName(artist) || image is not BitmapSource bitmap) return;
+        string key = NormalizeKey(artist);
+        if (string.IsNullOrEmpty(key)) return;
+        try
+        {
+            if (bitmap.CanFreeze && !bitmap.IsFrozen) bitmap.Freeze(); // off-UI freeze before permanent store
+        }
+        catch (InvalidOperationException) { return; }
+        _artistArtworkCache[key] = bitmap;
+    }
+
     public ImageSource? TryGetFromMemory(string artist, bool isHighRes)
     {
         if (IsInvalidArtistName(artist)) return null;
         var key = NormalizeKey(artist);
+        if (_artistArtworkCache.TryGetValue(key, out var permanent))
+            return permanent; // permanent session cache always wins; no reload/blank on scroll
         var quality = isHighRes ? ImageQuality.Large : ImageQuality.Medium;
         if (_memoryCache.TryGet(key, ImageKind.Artist, quality, out var cached) && cached != null)
         {
+            RememberArtistArtwork(artist, cached);
             return cached;
         }
         if (!isHighRes && _memoryCache.TryGet(key, ImageKind.Artist, ImageQuality.Large, out var highCached) && highCached != null)
         {
+            RememberArtistArtwork(artist, highCached);
             return highCached;
         }
         return null;
@@ -143,9 +170,12 @@ public sealed class ArtistImageProvider : IDisposable
         if (string.IsNullOrEmpty(key)) return null;
 
         var quality = isHighRes ? ImageQuality.Large : ImageQuality.Medium;
+        if (_artistArtworkCache.TryGetValue(key, out var permanent))
+            return permanent;
         if (_memoryCache.TryGet(key, ImageKind.Artist, quality, out var memCached) && memCached != null)
         {
             ImageDecodeMetrics.RecordMemoryHit();
+            RememberArtistArtwork(artist, memCached);
             return memCached;
         }
         ImageDecodeMetrics.RecordMemoryMiss();
@@ -169,6 +199,7 @@ public sealed class ArtistImageProvider : IDisposable
                 if (decoded != null)
                 {
                     _memoryCache.Set(key, ImageKind.Artist, quality, decoded);
+                    RememberArtistArtwork(artist, decoded); // permanent for the session
                 }
                 return decoded;
             },
@@ -178,7 +209,6 @@ public sealed class ArtistImageProvider : IDisposable
     private async Task<string?> FetchAndSaveArtistImageAsync(string artist, string key, CancellationToken ct)
     {
         string targetPath = Path.Combine(_cacheDir, key + ".jpg");
-        string tempPath = Path.Combine(_cacheDir, $"{Guid.NewGuid():N}.tmp");
 
         try
         {
@@ -207,20 +237,17 @@ public sealed class ArtistImageProvider : IDisposable
                 ct).ConfigureAwait(false);
             if (data.Length < 100) return null;
 
-            await File.WriteAllBytesAsync(tempPath, data, ct).ConfigureAwait(false);
-            File.Move(tempPath, targetPath, overwrite: true);
+            await MusicPlayer.Utilities.AtomicFile.AtomicWriteAllBytesAsync(targetPath, data, ct).ConfigureAwait(false);
 
             return targetPath;
         }
         catch (OperationCanceledException)
         {
-            TryDelete(tempPath);
             return null;
         }
         catch (Exception ex)
         {
             _logger?.LogWarning(ex, "Failed to fetch image for artist: {Artist}", artist);
-            TryDelete(tempPath);
             return null;
         }
     }
@@ -252,9 +279,7 @@ public sealed class ArtistImageProvider : IDisposable
 
                     if (processed.Length > 1000)
                     {
-                        string temp = file + ".upgtmp";
-                        await File.WriteAllBytesAsync(temp, processed, ct).ConfigureAwait(false);
-                        File.Move(temp, file, overwrite: true);
+                        await MusicPlayer.Utilities.AtomicFile.AtomicWriteAllBytesAsync(file, processed, ct).ConfigureAwait(false);
 
                         var key = Path.GetFileNameWithoutExtension(file);
                         _memoryCache.RemoveAllForSource(key);

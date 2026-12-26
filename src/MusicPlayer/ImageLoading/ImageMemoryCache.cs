@@ -22,7 +22,7 @@ public sealed class ImageMemoryCache
     private readonly Dictionary<string, LinkedListNode<CacheEntry>> _index = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CacheEntry> _lruList = new();
 
-    public ImageMemoryCache(long maxSizeBytes = 64 * 1024 * 1024) // 64 MB default
+    public ImageMemoryCache(long maxSizeBytes = 128 * 1024 * 1024) // 128 MB default
     {
         _maxSizeBytes = Math.Max(1024 * 1024, maxSizeBytes);
     }
@@ -124,7 +124,9 @@ public sealed class ImageMemoryCache
             var keysToRemove = new List<string>();
             foreach (var k in _index.Keys)
             {
-                if (k.EndsWith(":" + key, StringComparison.OrdinalIgnoreCase))
+                if (k.EndsWith(":" + key, StringComparison.OrdinalIgnoreCase)
+                    || k.Contains(":" + key + "|", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains(":" + key + "::", StringComparison.OrdinalIgnoreCase))
                 {
                     keysToRemove.Add(k);
                 }

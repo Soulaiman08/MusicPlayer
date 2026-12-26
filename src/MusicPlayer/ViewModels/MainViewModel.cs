@@ -32,20 +32,6 @@ using TagLib;
 
 namespace MusicPlayer.ViewModels;
 
-/// <summary>
-/// The kind of list a sort is applied to. It decides which field the cards are
-/// sorted by: the track title, the artist name, the album name, the genre name
-/// or the folder name.
-/// </summary>
-internal enum LibrarySortCollection
-{
-	Tracks,
-	Artists,
-	Albums,
-	Genres,
-	Folders
-}
-
 public partial class MainViewModel : ViewModelBase
 {
 	private readonly PlaybackService _playback;
@@ -73,6 +59,11 @@ public partial class MainViewModel : ViewModelBase
 	private Task<ApplicationShutdownResult>? _shutdownTask;
 	private readonly object _transientTimerGate = new();
 	private readonly List<DispatcherTimer> _transientTimers = new();
+	private readonly Dictionary<ToastItem, DispatcherTimer> _toastTimers = new();
+	private ToastItem? _loadingToast;
+	private ToastItem? _sleepToast;
+	private const int MaxTransientToasts = 3;
+	public ObservableCollection<ToastItem> Toasts { get; } = new();
 
 	// Bounds for each shutdown stage. The total is finite and smaller than the
 	// window-level fallback, so normal shutdown never reaches the fallback.
@@ -84,9 +75,7 @@ public partial class MainViewModel : ViewModelBase
 	private CancellationTokenSource? _lyricsLoadCts;
 	private string? _lyricsLoadTrackPath;
 	private string? _lyricsResolvedTrackPath;
-	private CancellationTokenSource? _lyricsBrowserCts;
 	private long _lyricsLoadGeneration;
-	private long _lyricsBrowserGeneration;
 
 	private string _currentArtistName = string.Empty;
 
@@ -97,11 +86,16 @@ public partial class MainViewModel : ViewModelBase
 	private int _artistTrackCount;
 	private string _currentView = "home";
 	private bool _isDrawerOpen;
+	// Silent rapid-click guard for the sidebar toggle: while a toggle
+	// transition is in flight (~260ms), extra toggles are ignored BEFORE
+	// IsDrawerOpen mutates, so state and drawer animation can never desync.
+	private bool _isSidebarToggleBusy;
+	private DispatcherTimer? _sidebarToggleUnlockTimer;
 	private bool _showMiniPlayer = true;
 	private bool _showFullPlayer;
 	private bool _showEqualizer;
+	private bool _showPlaylistsOverlay;
 	private bool _showSoundEffects;
-	private bool _showSpeedPitch;
 	private bool _showLyrics;
 	private bool _showSettings;
 	private bool _showQueue;
@@ -136,11 +130,9 @@ public partial class MainViewModel : ViewModelBase
 	private string _selectedLibraryTab = "songs";
 	private bool _isSelectMode;
 	private bool _isSongsSectionCollapsed;
-	private bool _showTrackBottomSheet;
 	private MusicTrack? _bottomSheetTrack;
 	private bool _showTrackInfo;
 	private bool _showSortMenu;
-	private bool _showOverflowMenu;
 	private bool _showLyricsSettings;
 	private bool _showLyricsSpeedPanel;
 	private MusicTrack? _currentTrack;
@@ -175,6 +167,7 @@ public partial class MainViewModel : ViewModelBase
 	private float _band7;
 	private float _band8;
 	private float _band9;
+	private float _preampDb;
 	private float _bassBoostStrength;
 	private bool _bassBoostEnabled;
 	private float _virtualizerStrength;
@@ -213,10 +206,6 @@ public partial class MainViewModel : ViewModelBase
 	private string _albumSearchQuery = string.Empty;
 	private string _albumArtStatus = string.Empty;
 
-	private List<string> _lrcAllFiles = new List<string>();
-
-	private List<(string folder, string[] files)> _lrcFolderData = new List<(string, string[])>();
-	private string _selectedLrcFolder = "ALL";
 	private string _lrcEditText = string.Empty;
 	private bool _lrcEditShowValidation;
 
@@ -242,6 +231,9 @@ public partial class MainViewModel : ViewModelBase
 	private System.Windows.Threading.DispatcherTimer? _sleepTimerTicker;
 	private DateTime? _sleepTimerEndTime;
 	private string _sleepTimerStatus = string.Empty;
+	private string _sleepTimerAfterAction = "Pause";
+	private string _sleepTimerRemainingText = string.Empty;
+	private bool _sleepTimerWaitingForTrackEnd;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand<object?>? setPlayingPageCommand;
@@ -325,9 +317,6 @@ public partial class MainViewModel : ViewModelBase
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand? showSoundEffectsPanelCommand;
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	private RelayCommand? showSpeedPitchPanelCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand? showLyricsPanelCommand;
@@ -441,6 +430,9 @@ public partial class MainViewModel : ViewModelBase
 	private RelayCommand<MusicTrack?>? hideTrackCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
+	private RelayCommand? unhideAllTracksCommand;
+
+	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand? addHiddenFilesDialogCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
@@ -522,9 +514,6 @@ public partial class MainViewModel : ViewModelBase
 	private RelayCommand? openAudioEditorCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	private RelayCommand? openLrcBrowserCommand;
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand? openLrcEditCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
@@ -540,12 +529,6 @@ public partial class MainViewModel : ViewModelBase
 	private RelayCommand? cancelSleepTimerCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	private RelayCommand<MusicTrack?>? openTrackBottomSheetCommand;
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	private RelayCommand? closeTrackBottomSheetCommand;
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand<MusicTrack?>? openTrackInfoCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
@@ -554,9 +537,6 @@ public partial class MainViewModel : ViewModelBase
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand? toggleSortMenuCommand;
 	private RelayCommand? openSortMenuCommand;
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	private RelayCommand? toggleOverflowMenuCommand;
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	private RelayCommand<string?>? selectSortOptionCommand;
@@ -640,6 +620,179 @@ public partial class MainViewModel : ViewModelBase
 
 	public BulkObservableCollection<MusicTrack> FolderDetailTracks { get; } = new BulkObservableCollection<MusicTrack>();
 
+	/// <summary>Immediate subfolders of the folder currently open in Folder Details.</summary>
+	public ObservableCollection<FolderItem> FolderDetailSubfolders { get; } = new ObservableCollection<FolderItem>();
+
+	/// <summary>Breadcrumb trail (Added Folders › … › current) for Folder Details.</summary>
+	public ObservableCollection<FolderCrumb> FolderBreadcrumbs { get; } = new ObservableCollection<FolderCrumb>();
+
+	private bool _showHiddenInFolders;
+	public bool ShowHiddenInFolders
+	{
+		get => _showHiddenInFolders;
+		set
+		{
+			if (!SetProperty(ref _showHiddenInFolders, value)) return;
+			if (IsAllSongsFolderDrilled && _allSongsFolderPath is { Length: > 0 } drilledPath)
+				LoadFolderDetail(drilledPath);
+			else if (string.Equals(CurrentView, "folder_detail", StringComparison.OrdinalIgnoreCase)
+				&& FolderBreadcrumbs.LastOrDefault()?.Path is { Length: > 0 } currentPath)
+				LoadFolderDetail(currentPath);
+		}
+	}
+
+	// In-tab folder drill for All Songs → Folders: the path lives here while
+	// CurrentView stays "songs", so the header/tab strip never leave All Songs.
+	private string? _allSongsFolderPath;
+	// Drill requested but not yet published: the Folders-tab display flips
+	// to this path only inside the same dispatcher operation that replaces
+	// the detail collections, so no frame ever renders stale/empty rows
+	// against the new container (first-track / entry flashes).
+	private string? _pendingAllSongsFolderPath;
+	// While publishing a folder load, collection handlers must not rebuild
+	// the unified rows per change: one refresh at the end of the publish.
+	private bool _suppressFolderDetailUnifiedRefresh;
+	public string? AllSongsFolderPath => _allSongsFolderPath;
+	public bool IsAllSongsFolderDrilled => !string.IsNullOrEmpty(_allSongsFolderPath);
+	public bool IsAllSongsFoldersTabActive =>
+		string.Equals(CurrentView, "songs", StringComparison.OrdinalIgnoreCase)
+		&& string.Equals(CurrentTab, "folders", StringComparison.OrdinalIgnoreCase);
+
+	/// <summary>What the Folders tab lists: the managed roots at rest, the
+	/// drilled folder's unified rows (subfolders + tracks) after a drill.</summary>
+	public System.Collections.IEnumerable FoldersTabDisplayItems =>
+		IsAllSongsFolderDrilled ? FolderDetailUnifiedRows : Folders;
+
+	public void OpenFolderInAllSongsTab(string path)
+	{
+		if (string.IsNullOrWhiteSpace(path)) return;
+		// Do NOT flip the display source yet: FolderDetailUnifiedRows still
+		// holds the previous folder's rows until the async load publishes.
+		// The publish operation activates the drill atomically (see
+		// LoadFolderDetailAsync), so the selector never evaluates a stale
+		// track against the new container and no empty frame precedes it.
+		_pendingAllSongsFolderPath = path;
+		LoadFolderDetail(path);
+	}
+
+	public void CloseAllSongsFolderDrill()
+	{
+		_pendingAllSongsFolderPath = null;
+		if (_allSongsFolderPath == null) return;
+		_allSongsFolderPath = null;
+		OnPropertyChanged(nameof(AllSongsFolderPath));
+		OnPropertyChanged(nameof(IsAllSongsFolderDrilled));
+		OnPropertyChanged(nameof(FoldersTabDisplayItems));
+	}
+
+	private RelayCommand? _allSongsFolderUpCommand;
+	public IRelayCommand AllSongsFolderUpCommand => _allSongsFolderUpCommand ??= new RelayCommand(AllSongsFolderUp);
+
+	private void AllSongsFolderUp()
+	{
+		if (!IsAllSongsFolderDrilled) return;
+		if (FolderBreadcrumbs.Count >= 2 && FolderBreadcrumbs[^2].Path is { Length: > 0 } parent)
+			OpenFolderInAllSongsTab(parent);
+		else
+			CloseAllSongsFolderDrill();
+	}
+
+	private RelayCommand? _toggleShowHiddenInFoldersCommand;
+	public IRelayCommand ToggleShowHiddenInFoldersCommand => _toggleShowHiddenInFoldersCommand ??= new RelayCommand(() => ShowHiddenInFolders = !ShowHiddenInFolders);
+
+	// True while a Folders detail view is showing hidden files: Hide must keep
+	// the row visible (dimmed at 0.45 / non-playable) and refresh in place,
+	// never remove it until a manual refresh.
+	private bool KeepHiddenTracksInFolderView =>
+		ShowHiddenInFolders
+		&& (string.Equals(CurrentView, "folder_detail", StringComparison.OrdinalIgnoreCase)
+			|| (IsAllSongsFoldersTabActive && IsAllSongsFolderDrilled));
+
+	private void ReloadFolderDetailInPlace()
+	{
+		if (!ShowHiddenInFolders) return;
+		// Inside All Songs → Folders the drill path is authoritative (the
+		// breadcrumb trail alone would also work, but the drilled path is
+		// the in-tab state itself).
+		if (IsAllSongsFoldersTabActive && _allSongsFolderPath is { Length: > 0 } drilledPath)
+		{
+			LoadFolderDetail(drilledPath);
+			return;
+		}
+		if (string.Equals(CurrentView, "folder_detail", StringComparison.OrdinalIgnoreCase)
+			&& FolderBreadcrumbs.LastOrDefault()?.Path is { Length: > 0 } currentPath)
+			LoadFolderDetail(currentPath);
+	}
+
+	private RelayCommand? _navigateFolderUpCommand;
+	public IRelayCommand NavigateFolderUpCommand => _navigateFolderUpCommand ??= new RelayCommand(NavigateFolderUp);
+
+	private void NavigateFolderUp()
+	{
+		if (!string.Equals(CurrentView, "folder_detail", StringComparison.OrdinalIgnoreCase)) return;
+		if (FolderBreadcrumbs.Count >= 2)
+		{
+			var parent = FolderBreadcrumbs[^2];
+			if (!string.IsNullOrWhiteSpace(parent.Path))
+			{
+				NavigateToFolder(parent.Path);
+				return;
+			}
+		}
+		Navigate("folders");
+	}
+
+	/// <summary>Subfolders visible in Grid View after the active search/sort.</summary>
+	public BulkObservableCollection<FolderItem> FolderDetailVisibleSubfolders { get; } = new BulkObservableCollection<FolderItem>();
+
+	public bool HasVisibleFolderDetailSubfolders => FolderDetailVisibleSubfolders.Count > 0;
+
+	public sealed record FolderCrumb(string Name, string? Path, bool ShowChevron, bool IsCurrent = false);
+
+	/// <summary>Unified Folder Details list rows: subfolders (FolderItem)
+	/// first, then the displayed tracks (MusicTrack). Search and sort apply
+	/// to both segments; the track table binds to this in List View.</summary>
+	public BulkObservableCollection<object> FolderDetailUnifiedRows { get; } = new BulkObservableCollection<object>();
+
+	private void RefreshFolderDetailUnifiedRows()
+	{
+		string query = IsSearchActive ? SearchQuery.Trim() : string.Empty;
+		var folders = FolderDetailSubfolders.Where(folder =>
+			query.Length == 0 || (!string.IsNullOrEmpty(folder.Name) && folder.Name.Contains(query, StringComparison.OrdinalIgnoreCase)));
+		var orderedFolders = IsLibrarySortDescending
+			? folders.OrderByDescending(folder => folder.Name, StringComparer.CurrentCultureIgnoreCase)
+			: folders.OrderBy(folder => folder.Name, StringComparer.CurrentCultureIgnoreCase);
+
+		var rows = new List<object>();
+		foreach (var folder in orderedFolders) rows.Add(folder);
+		foreach (var track in DisplayedFolderDetailTracks) rows.Add(track);
+
+		FolderDetailUnifiedRows.ReplaceAll(rows);
+		FolderDetailVisibleSubfolders.ReplaceAll(orderedFolders.ToList());
+		OnPropertyChanged("HasNoSearchResults");
+		OnPropertyChanged("HasFolderDetailSubfolders");
+		OnPropertyChanged("HasVisibleFolderDetailSubfolders");
+		OnPropertyChanged("HasDisplayedFolderDetailTracks");
+	}
+
+	public bool HasFolderDetailSubfolders => FolderDetailSubfolders.Count > 0;
+
+	public bool HasDisplayedFolderDetailTracks => DisplayedFolderDetailTracks.Count > 0;
+
+	private bool _canAddFolderAtCurrentLevel = true;
+	/// <summary>False inside an added folder's subfolder: adding a new library
+	/// root only makes sense at the root level.</summary>
+	public bool CanAddFolderAtCurrentLevel
+	{
+		get => _canAddFolderAtCurrentLevel;
+		private set
+		{
+			if (_canAddFolderAtCurrentLevel == value) return;
+			_canAddFolderAtCurrentLevel = value;
+			OnPropertyChanged("CanAddFolderAtCurrentLevel");
+		}
+	}
+
 
 	public ConcurrentDictionary<string, string> ArtistImages { get; } = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -655,6 +808,8 @@ public partial class MainViewModel : ViewModelBase
 
 
 	public BulkObservableCollection<MusicTrack> ArtistDetailTracks { get; } = new BulkObservableCollection<MusicTrack>();
+
+	public ObservableCollection<string> ArtistDetailTabs { get; } = new ObservableCollection<string>();
 
 	public BulkObservableCollection<MusicTrack> GenreDetailTracks { get; } = new BulkObservableCollection<MusicTrack>();
 
@@ -730,11 +885,34 @@ public partial class MainViewModel : ViewModelBase
 				_currentFolderName = value;
 				OnPropertyChanged("CurrentFolderName");
 				OnPropertyChanged("CurrentPageTitle");
+				OnPropertyChanged("CurrentTrackListTitle");
 			}
 		}
 	}
 
-	public string CurrentGenreName { get; set; } = string.Empty;
+	private string _currentGenreName = string.Empty;
+	public string CurrentGenreName
+	{
+		get => _currentGenreName;
+		set
+		{
+			if (_currentGenreName != value)
+			{
+				_currentGenreName = value;
+				OnPropertyChanged("CurrentGenreName");
+				OnPropertyChanged("CurrentPageTitle");
+			}
+		}
+	}
+
+	public string GenreDetailDurationText
+	{
+		get
+		{
+			var total = TimeSpan.FromMilliseconds(Math.Max(0, GenreDetailTracks.Sum(t => t.Duration)));
+			return total.TotalHours >= 1 ? $"{(int)total.TotalHours} h {total.Minutes} min" : $"{(int)total.TotalMinutes} min";
+		}
+	}
 
 	public string CurrentArtistName
 	{
@@ -788,6 +966,7 @@ public partial class MainViewModel : ViewModelBase
 				_artistAlbumCount = value;
 				OnPropertyChanged("ArtistAlbumCount");
 				OnPropertyChanged("ArtistDetailStats");
+				UpdateArtistDetailTabs();
 			}
 		}
 	}
@@ -805,8 +984,17 @@ public partial class MainViewModel : ViewModelBase
 				_artistTrackCount = value;
 				OnPropertyChanged("ArtistTrackCount");
 				OnPropertyChanged("ArtistDetailStats");
+				UpdateArtistDetailTabs();
 			}
 		}
+	}
+
+	private void UpdateArtistDetailTabs()
+	{
+		ArtistDetailTabs.Clear();
+		ArtistDetailTabs.Add($"Tracks {ArtistTrackCount}");
+		ArtistDetailTabs.Add($"Albums {ArtistAlbumCount}");
+		OnPropertyChanged(nameof(ArtistDetailTabs));
 	}
 
 	public string ArtistDetailStats => $"{ArtistAlbumCount} album{((ArtistAlbumCount != 1) ? "s" : "")} & {ArtistTrackCount} track{((ArtistTrackCount != 1) ? "s" : "")}";
@@ -1127,6 +1315,37 @@ public partial class MainViewModel : ViewModelBase
 		}
 	}
 
+	public string SleepTimerAfterAction
+	{
+		get => _sleepTimerAfterAction;
+		set
+		{
+			if (_sleepTimerAfterAction == value) return;
+			_sleepTimerAfterAction = value;
+			OnPropertyChanged(nameof(SleepTimerAfterAction));
+		}
+	}
+
+	public string SleepTimerRemainingText
+	{
+		get => _sleepTimerRemainingText;
+		private set
+		{
+			if (_sleepTimerRemainingText == value) return;
+			_sleepTimerRemainingText = value;
+			OnPropertyChanged(nameof(SleepTimerRemainingText));
+			SyncSleepToastCore(value);
+		}
+	}
+
+	private static string FormatSleepTimerRemaining(TimeSpan rem)
+	{
+		if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
+		return rem.TotalHours >= 1
+			? $"{(int)rem.TotalHours}:{rem.Minutes:D2}:{rem.Seconds:D2}"
+			: $"{(int)rem.TotalMinutes:D2}:{rem.Seconds:D2}";
+	}
+
 	public double LyricsSpeedOffset
 	{
 		get
@@ -1138,6 +1357,9 @@ public partial class MainViewModel : ViewModelBase
 			_settings.LyricsSpeedOffset = value;
 			OnPropertyChanged("LyricsSpeedOffset");
 			OnPropertyChanged("LyricsSpeedLabel");
+			// Re-evaluate the active line right away so the change is visible
+			// without waiting for the next position tick.
+			RefreshLyricHighlight();
 		}
 	}
 
@@ -1228,6 +1450,43 @@ public partial class MainViewModel : ViewModelBase
 	public bool IsSeeking { get; set; }
 
 	public string CurrentSpeedDisplay => $"{Speed:0.00}x";
+
+	public string SpeedButtonLabel => Speed.ToString("0.##", CultureInfo.InvariantCulture) + "x";
+
+	public bool IsSpeedPitchModified => Math.Abs(Speed - 1f) > 0.005f || Math.Abs(PitchDisplay - 1f) > 0.005f;
+
+	private bool _linkSpeedPitch;
+	private bool _isSyncingSpeedPitch;
+
+	public bool LinkSpeedPitch
+	{
+		get => _linkSpeedPitch;
+		set
+		{
+			if (!EqualityComparer<bool>.Default.Equals(_linkSpeedPitch, value))
+			{
+				_linkSpeedPitch = value;
+				OnPropertyChanged(nameof(LinkSpeedPitch));
+				if (value) ApplyLinkFromSpeed();
+			}
+		}
+	}
+
+	private void ApplyLinkFromSpeed()
+	{
+		if (_isSyncingSpeedPitch) return;
+		_isSyncingSpeedPitch = true;
+		try { Pitch = (float)(12.0 * Math.Log2(Math.Clamp(Speed, 0.5f, 2f))); }
+		finally { _isSyncingSpeedPitch = false; }
+	}
+
+	private void ApplyLinkFromPitch()
+	{
+		if (_isSyncingSpeedPitch) return;
+		_isSyncingSpeedPitch = true;
+		try { Speed = (float)Math.Pow(2.0, Math.Clamp(Pitch / 12f, -1f, 1f)); }
+		finally { _isSyncingSpeedPitch = false; }
+	}
 
 	public string CurrentPitchDisplay => $"{PitchDisplay:0.00}";
 
@@ -1405,12 +1664,12 @@ public partial class MainViewModel : ViewModelBase
 
 	public string CurrentTrackListTitle => CurrentView switch
 	{
-		"recent" => "RECENT PLAY", 
-		"recent_add" => "RECENT ADD", 
-		"most_played" => "MOST PLAYED", 
-		"favorites" => "FAVORITES", 
+		"recent" => "Recent Play", 
+		"recent_add" => "Recent Add", 
+		"most_played" => "Most Play", 
+		"favorites" => "Favorites", 
 		"folder_detail" => CurrentFolderName, 
-		_ => "ALL SONGS", 
+		_ => "All Songs", 
 	};
 
 	public string CurrentPageTitle => CurrentView switch
@@ -1422,15 +1681,15 @@ public partial class MainViewModel : ViewModelBase
 		"genres" => "Genres",
 		"playlists" => "Playlists",
 		"folders" => "Folders",
-		"recent" => "Recent Plays",
-		"recent_add" => "Recently Added",
-		"most_played" => "Most Played",
+		"recent" => "Recent Play",
+		"recent_add" => "Recent Add",
+		"most_played" => "Most Play",
 		"favorites" => "Favorites",
 		"artist_detail" => !string.IsNullOrEmpty(CurrentArtistName) ? $"Artists  ›  {CurrentArtistName}" : "Artist Details",
 		"album_detail" => !string.IsNullOrEmpty(CurrentAlbumName) ? $"Albums  ›  {CurrentAlbumName}" : "Album Details",
 		"playlist_detail" => !string.IsNullOrEmpty(CurrentPlaylistName) ? $"Playlists  ›  {CurrentPlaylistName}" : (!string.IsNullOrEmpty(CurrentPlaylist?.Name) ? $"Playlists  ›  {CurrentPlaylist.Name}" : "Playlist Details"),
 		"folder_detail" => !string.IsNullOrEmpty(CurrentFolderName) ? $"Folders  ›  {CurrentFolderName}" : "Folder Details",
-		"genre_detail" => "Genre Details",
+		"genre_detail" => !string.IsNullOrEmpty(CurrentGenreName) ? $"Genres  ›  {CurrentGenreName}" : "Genre Details",
 		"queue" => "Queue",
 		"settings" => "Settings",
 		"theme_gallery" => "Themes & Wallpaper",
@@ -1446,7 +1705,9 @@ public partial class MainViewModel : ViewModelBase
 	{
 		get
 		{
-			if (IsSearching)
+			// An open search box with an empty query must show the full list,
+			// not an empty SearchResults collection.
+			if (IsSearchActive)
 			{
 				return SearchResults;
 			}
@@ -1462,11 +1723,11 @@ public partial class MainViewModel : ViewModelBase
 		}
 	}
 
-	public ObservableCollection<MusicTrack> DisplayedRecentPlayTracks => (IsSearching && CurrentView == "recent") ? SearchResults : RecentPlayTracks;
-	public ObservableCollection<MusicTrack> DisplayedRecentAddTracks => (IsSearching && CurrentView == "recent_add") ? SearchResults : RecentAddTracks;
-	public ObservableCollection<MusicTrack> DisplayedMostPlayedTracks => (IsSearching && CurrentView == "most_played") ? SearchResults : MostPlayedTracks;
-	public ObservableCollection<MusicTrack> DisplayedFavoriteTracks => (IsSearching && CurrentView == "favorites") ? SearchResults : FavoriteTracks;
-	public ObservableCollection<MusicTrack> DisplayedFolderDetailTracks => (IsSearching && CurrentView == "folder_detail") ? SearchResults : FolderDetailTracks;
+	public ObservableCollection<MusicTrack> DisplayedRecentPlayTracks => (IsSearchActive && CurrentView == "recent") ? SearchResults : RecentPlayTracks;
+	public ObservableCollection<MusicTrack> DisplayedRecentAddTracks => (IsSearchActive && CurrentView == "recent_add") ? SearchResults : RecentAddTracks;
+	public ObservableCollection<MusicTrack> DisplayedMostPlayedTracks => (IsSearchActive && CurrentView == "most_played") ? SearchResults : MostPlayedTracks;
+	public ObservableCollection<MusicTrack> DisplayedFavoriteTracks => (IsSearchActive && CurrentView == "favorites") ? SearchResults : FavoriteTracks;
+	public ObservableCollection<MusicTrack> DisplayedFolderDetailTracks => (IsSearchActive && CurrentView == "folder_detail") ? SearchResults : FolderDetailTracks;
 
 	private void NotifyDedicatedDisplayedTracks(string? view)
 	{
@@ -1506,13 +1767,15 @@ public partial class MainViewModel : ViewModelBase
 			bool flag = IsSearching && !string.IsNullOrWhiteSpace(SearchQuery);
 			if (flag)
 			{
-				flag = SelectedLibraryTab switch
-				{
-					"artists" => FilteredArtists.Count == 0, 
-					"albums" => FilteredAlbums.Count == 0, 
-					"genres" => FilteredGenres.Count == 0, 
-					_ => SearchResults.Count == 0, 
-				};
+				flag = CurrentView == "folder_detail"
+					? FolderDetailUnifiedRows.Count == 0
+					: SelectedLibraryTab switch
+					{
+						"artists" => FilteredArtists.Count == 0,
+						"albums" => FilteredAlbums.Count == 0,
+						"genres" => FilteredGenres.Count == 0,
+						_ => SearchResults.Count == 0,
+					};
 			}
 			return flag;
 		}
@@ -1585,7 +1848,8 @@ public partial class MainViewModel : ViewModelBase
 				"recent_add" => RecentAddTracks.Count == 0,
 				"most_played" => MostPlayedTracks.Count == 0,
 				"favorites" => FavoriteTracks.Count == 0,
-				"folder_detail" => FolderDetailTracks.Count == 0,
+				"folders" => Folders.Count == 0,
+				"folder_detail" => FolderDetailTracks.Count == 0 && FolderDetailSubfolders.Count == 0,
 				_ => DisplayedTracks.Count == 0
 			};
 		}
@@ -1609,6 +1873,25 @@ public partial class MainViewModel : ViewModelBase
 
 	public BulkObservableCollection<PlaylistViewModel> PlaylistSelectList { get; } = new BulkObservableCollection<PlaylistViewModel>();
 
+	private string _reverseConcealedAlbumKey = string.Empty;
+
+	// Canonical "Album\u001fArtist" key of the album whose card artwork is
+	// deterministically concealed during a reverse hero flight ("" = none).
+	// Bound by album card templates so the destination cover is born at
+	// Opacity=0 on frame 0 - no visual-tree search can race the render pass.
+	public string ReverseConcealedAlbumKey
+	{
+		get => _reverseConcealedAlbumKey;
+		set
+		{
+			if (_reverseConcealedAlbumKey != value)
+			{
+				_reverseConcealedAlbumKey = value;
+				OnPropertyChanged(nameof(ReverseConcealedAlbumKey));
+			}
+		}
+	}
+
 
 	public BulkObservableCollection<string> LrcLocalFiles { get; } = new BulkObservableCollection<string>();
 
@@ -1616,7 +1899,7 @@ public partial class MainViewModel : ViewModelBase
 	public BulkObservableCollection<string> LrcFilteredFiles { get; } = new BulkObservableCollection<string>();
 
 
-	public BulkObservableCollection<string> LrcFolderNames { get; } = new BulkObservableCollection<string>();
+
 
 
 	public ObservableCollection<string> LrcSearchResults { get; } = new ObservableCollection<string>();
@@ -2015,6 +2298,23 @@ public partial class MainViewModel : ViewModelBase
 		}
 	}
 
+	public bool ShowPlaylistsOverlay
+	{
+		get
+		{
+			return _showPlaylistsOverlay;
+		}
+		set
+		{
+			if (!EqualityComparer<bool>.Default.Equals(_showPlaylistsOverlay, value))
+			{
+				OnPropertyChanging("ShowPlaylistsOverlay");
+				_showPlaylistsOverlay = value;
+				OnPropertyChanged("ShowPlaylistsOverlay");
+			}
+		}
+	}
+
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
 	public bool ShowSoundEffects
@@ -2030,25 +2330,6 @@ public partial class MainViewModel : ViewModelBase
 				OnPropertyChanging("ShowSoundEffects");
 				_showSoundEffects = value;
 				OnPropertyChanged("ShowSoundEffects");
-			}
-		}
-	}
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
-	public bool ShowSpeedPitch
-	{
-		get
-		{
-			return _showSpeedPitch;
-		}
-		set
-		{
-			if (!EqualityComparer<bool>.Default.Equals(_showSpeedPitch, value))
-			{
-				OnPropertyChanging("ShowSpeedPitch");
-				_showSpeedPitch = value;
-				OnPropertyChanged("ShowSpeedPitch");
 			}
 		}
 	}
@@ -2240,31 +2521,175 @@ public partial class MainViewModel : ViewModelBase
 
 	public void ShowStatusBarLoading(string message)
 	{
-		StatusBarMessage = message;
-		IsStatusBarHiddenLinkVisible = false;
-		IsStatusBarLoading = true;
-		IsStatusBarVisible = true;
+		if (_loadingToast is not null && Toasts.Contains(_loadingToast))
+		{
+			if (_loadingToast.IsDismissing) CancelDismissCore(_loadingToast);
+			_loadingToast.Message = message;
+			_loadingToast.ActionText = string.Empty;
+			_loadingToast.IsLoading = true;
+		}
+		else
+		{
+			_loadingToast = new ToastItem { Message = message, IsLoading = true };
+			Toasts.Insert(0, _loadingToast);
+		}
+		SyncLegacyStatusBar();
 	}
 
 	public void ShowStatusBar(string message, int durationMs = 2500)
+		=> ShowStatusBarCore(message, durationMs, string.Empty);
+
+	private void ShowStatusBarCore(string message, int durationMs, string actionText)
 	{
-		StatusBarMessage = message;
-		IsStatusBarHiddenLinkVisible = false;
-		IsStatusBarLoading = false;
-		IsStatusBarVisible = true;
+		if (string.IsNullOrEmpty(message))
+		{
+			DismissAllToastsCore();
+			return;
+		}
+
+		ToastItem item;
+		if (_loadingToast is not null && Toasts.Contains(_loadingToast))
+		{
+			item = _loadingToast;
+			_loadingToast = null;
+			if (item.IsDismissing) CancelDismissCore(item);
+			item.Message = message;
+			item.ActionText = actionText;
+			item.IsLoading = false;
+		}
+		else
+		{
+			var existing = Toasts.FirstOrDefault(t =>
+				!t.IsSleepTimer && !t.IsDismissing && !t.IsLoading
+				&& t.Message == message && t.ActionText == actionText);
+			if (existing is not null)
+			{
+				RestartToastTimer(existing, durationMs);
+				SyncLegacyStatusBar();
+				return;
+			}
+
+			item = new ToastItem { Message = message, ActionText = actionText, IsLoading = false };
+			Toasts.Insert(0, item);
+			EnforceTransientToastCap();
+		}
+
+		RestartToastTimer(item, durationMs);
+		SyncLegacyStatusBar();
+	}
+
+	private void RestartToastTimer(ToastItem item, int durationMs)
+	{
+		StopToastTimer(item);
+		if (durationMs <= 0) return;
+
 		var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(durationMs) };
 		TrackTransientTimer(timer);
 		timer.Tick += (_, _) =>
 		{
 			timer.Stop();
 			lock (_transientTimerGate) { _transientTimers.Remove(timer); }
-			if (!IsStatusBarLoading)
-			{
-				IsStatusBarVisible = false;
-				IsStatusBarHiddenLinkVisible = false;
-			}
+			BeginDismissCore(item);
 		};
+		_toastTimers[item] = timer;
 		timer.Start();
+	}
+
+	private void StopToastTimer(ToastItem item)
+	{
+		if (!_toastTimers.TryGetValue(item, out var timer)) return;
+		_toastTimers.Remove(item);
+		try { timer.Stop(); }
+		catch (ObjectDisposedException) { }
+		lock (_transientTimerGate) { _transientTimers.Remove(timer); }
+	}
+
+	// Two-phase dismissal: mark IsDismissing and let the host play the exit
+	// (inner slide-out plus outer height collapse). The item is removed
+	// from the collection ONLY by CompleteDismissToast, which the host
+	// calls from inside its exit Storyboard.Completed — never from a timer
+	// here — so the animation can never be torn down mid-flight.
+	private void BeginDismissCore(ToastItem item)
+	{
+		if (!Toasts.Contains(item) || item.IsDismissing) return;
+		StopToastTimer(item);
+		item.IsDismissing = true;
+		SyncLegacyStatusBar();
+	}
+
+	private void CancelDismissCore(ToastItem item)
+		=> item.IsDismissing = false;
+
+	public void CompleteDismissToast(ToastItem? item)
+	{
+		if (item is null) return;
+		// Always remove on the UI dispatcher, and tolerate double-completion:
+		// RemoveToastCore is a no-op (returns false) if already removed.
+		var dispatcher = System.Windows.Application.Current?.Dispatcher;
+		if (dispatcher is not null && !dispatcher.CheckAccess())
+		{
+			dispatcher.BeginInvoke(new Action(() => RemoveToastCore(item)));
+			return;
+		}
+		RemoveToastCore(item);
+	}
+
+	private void EnforceTransientToastCap()
+	{
+		while (Toasts.Count(t => !t.IsSleepTimer && !t.IsLoading && !t.IsDismissing) > MaxTransientToasts)
+		{
+			var oldest = Toasts.Last(t => !t.IsSleepTimer && !t.IsLoading && !t.IsDismissing);
+			BeginDismissCore(oldest);
+		}
+	}
+
+	public void DismissToast(ToastItem? item)
+	{
+		if (item is null) return;
+		BeginDismissCore(item);
+	}
+
+	private void RemoveToastCore(ToastItem item)
+	{
+		StopToastTimer(item);
+		if (ReferenceEquals(_loadingToast, item)) _loadingToast = null;
+		if (ReferenceEquals(_sleepToast, item)) _sleepToast = null;
+		if (Toasts.Remove(item)) SyncLegacyStatusBar();
+	}
+
+	private void DismissAllToastsCore()
+	{
+		foreach (var item in Toasts.ToList()) BeginDismissCore(item);
+	}
+
+	private void SyncSleepToastCore(string remaining)
+	{
+		if (string.IsNullOrEmpty(remaining))
+		{
+			if (_sleepToast is not null) BeginDismissCore(_sleepToast);
+			return;
+		}
+
+		if (_sleepToast is not null && Toasts.Contains(_sleepToast))
+		{
+			if (_sleepToast.IsDismissing) CancelDismissCore(_sleepToast);
+			_sleepToast.Message = $"Sleep timer · {remaining}";
+		}
+		else
+		{
+			_sleepToast = new ToastItem { IsSleepTimer = true, Message = $"Sleep timer · {remaining}" };
+			Toasts.Insert(0, _sleepToast);
+		}
+		SyncLegacyStatusBar();
+	}
+
+	private void SyncLegacyStatusBar()
+	{
+		var latest = Toasts.FirstOrDefault(t => !t.IsSleepTimer);
+		StatusBarMessage = latest?.Message ?? string.Empty;
+		IsStatusBarLoading = _loadingToast is not null && Toasts.Contains(_loadingToast);
+		IsStatusBarHiddenLinkVisible = latest?.HasAction == true;
+		IsStatusBarVisible = Toasts.Any(t => !t.IsSleepTimer);
 	}
 
 	public long ThemeApplyGeneration => _themeApplyGeneration;
@@ -2298,21 +2723,7 @@ public partial class MainViewModel : ViewModelBase
 	}
 
 	public void ShowHiddenSuccessBar()
-	{
-		StatusBarMessage = "Hidden successfully! You can manage your music in ";
-		IsStatusBarHiddenLinkVisible = true;
-		IsStatusBarVisible = true;
-		var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(4000) };
-		TrackTransientTimer(timer);
-		timer.Tick += (_, _) =>
-		{
-			timer.Stop();
-			lock (_transientTimerGate) { _transientTimers.Remove(timer); }
-			IsStatusBarVisible = false;
-			IsStatusBarHiddenLinkVisible = false;
-		};
-		timer.Start();
-	}
+		=> ShowStatusBarCore("Hidden successfully. You can manage them in ", 4000, "Hidden files.");
 
 	public int CurrentPlaylistId
 	{
@@ -2464,39 +2875,19 @@ public partial class MainViewModel : ViewModelBase
 		_ => "title|artist|album|year|duration|size|date_added|folder|random",
 	};
 
-	internal static string ApplicableSortCriteria(string scope) => SortCriteriaForCollection(CollectionForScope(scope));
+	internal static string ApplicableSortCriteria(string scope) => LibrarySortHelper.ApplicableSortCriteria(scope);
 
-	internal static LibrarySortCollection CollectionForScope(string scope) => scope switch
-	{
-		"artists" => LibrarySortCollection.Artists,
-		"albums" => LibrarySortCollection.Albums,
-		"genres" => LibrarySortCollection.Genres,
-		"folders" => LibrarySortCollection.Folders,
-		_ => LibrarySortCollection.Tracks,
-	};
+	internal static LibrarySortCollection CollectionForScope(string scope) => LibrarySortHelper.CollectionForScope(scope);
 
 	internal static bool IsSortCriterionApplicable(string scope, string criterion) =>
-		SortCriteriaForCollection(CollectionForScope(scope))
-			.Split('|')
-			.Contains(criterion, StringComparer.OrdinalIgnoreCase);
+		LibrarySortHelper.IsSortCriterionApplicable(scope, criterion);
 
 	/// <summary>The criteria the sort menu offers for the tab on screen.</summary>
 	public string ApplicableLibrarySortCriteria => ApplicableSortCriteria(CurrentSortScope());
 
 	private LibrarySortCollection CurrentSortCollection() => CollectionForScope(CurrentSortScope());
 
-	internal static string SortCriterionDisplayName(string? criterion) => NormalizeSortCriterion(criterion) switch
-	{
-		"artist" => "Artist",
-		"album" => "Album",
-		"year" => "Year",
-		"duration" => "Duration",
-		"size" => "Size",
-		"date_added" => "Date added",
-		"folder" => "Folder",
-		"random" => "Random",
-		_ => "Title",
-	};
+	internal static string SortCriterionDisplayName(string? criterion) => LibrarySortHelper.SortCriterionDisplayName(criterion);
 
 	/// <summary>
 	/// The direction of the active sort.
@@ -2535,11 +2926,8 @@ public partial class MainViewModel : ViewModelBase
 	/// The direction of a criterion: its own remembered direction, or its
 	/// natural one ("date added" starts with the newest first).
 	/// </summary>
-	internal static bool ResolveDirection(IReadOnlyDictionary<string, bool> directions, string criterion)
-	{
-		string key = NormalizeSortCriterion(criterion);
-		return directions.TryGetValue(key, out bool descending) ? descending : DefaultSortDirection(key);
-	}
+	internal static bool ResolveDirection(IReadOnlyDictionary<string, bool> directions, string criterion) =>
+		LibrarySortHelper.ResolveDirection(directions, criterion);
 
 	private void LoadSortDirections()
 	{
@@ -2636,25 +3024,6 @@ public partial class MainViewModel : ViewModelBase
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
-	public bool ShowTrackBottomSheet
-	{
-		get
-		{
-			return _showTrackBottomSheet;
-		}
-		set
-		{
-			if (!EqualityComparer<bool>.Default.Equals(_showTrackBottomSheet, value))
-			{
-				OnPropertyChanging("ShowTrackBottomSheet");
-				_showTrackBottomSheet = value;
-				OnPropertyChanged("ShowTrackBottomSheet");
-			}
-		}
-	}
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
 	public MusicTrack? BottomSheetTrack
 	{
 		get
@@ -2708,25 +3077,6 @@ public partial class MainViewModel : ViewModelBase
 				OnPropertyChanging("ShowSortMenu");
 				_showSortMenu = value;
 				OnPropertyChanged("ShowSortMenu");
-			}
-		}
-	}
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
-	public bool ShowOverflowMenu
-	{
-		get
-		{
-			return _showOverflowMenu;
-		}
-		set
-		{
-			if (!EqualityComparer<bool>.Default.Equals(_showOverflowMenu, value))
-			{
-				OnPropertyChanging("ShowOverflowMenu");
-				_showOverflowMenu = value;
-				OnPropertyChanged("ShowOverflowMenu");
 			}
 		}
 	}
@@ -3176,6 +3526,24 @@ public partial class MainViewModel : ViewModelBase
 				_eqEnabled = value;
 				OnEqEnabledChanged(value);
 				OnPropertyChanged("EqEnabled");
+			}
+		}
+	}
+
+	public float PreampDb
+	{
+		get
+		{
+			return _preampDb;
+		}
+		set
+		{
+			if (!EqualityComparer<float>.Default.Equals(_preampDb, value))
+			{
+				OnPropertyChanging("PreampDb");
+				_preampDb = value;
+				OnPreampDbChanged(value);
+				OnPropertyChanged("PreampDb");
 			}
 		}
 	}
@@ -3759,27 +4127,6 @@ public partial class MainViewModel : ViewModelBase
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
-	public string SelectedLrcFolder
-	{
-		get
-		{
-			return _selectedLrcFolder;
-		}
-		[MemberNotNull("_selectedLrcFolder")]
-		set
-		{
-			if (!EqualityComparer<string>.Default.Equals(_selectedLrcFolder, value))
-			{
-				OnPropertyChanging("SelectedLrcFolder");
-				_selectedLrcFolder = value;
-				OnSelectedLrcFolderChanged(value);
-				OnPropertyChanged("SelectedLrcFolder");
-			}
-		}
-	}
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
 	public string LrcEditText
 	{
 		get
@@ -3796,6 +4143,32 @@ public partial class MainViewModel : ViewModelBase
 				OnPropertyChanged("LrcEditText");
 			}
 		}
+	}
+
+	/// <summary>.lrc path shown as the editor subtitle (derived from the audio path).</summary>
+	public string LrcEditPath => _lrcEditPath;
+
+	// Edit Lyrics is an overlay INSIDE the FullPlayer, not a route change,
+	// so opening it never hides the player behind it.
+	private bool _showLrcEditOverlay;
+	public bool ShowLrcEditOverlay
+	{
+		get => _showLrcEditOverlay;
+		set
+		{
+			if (_showLrcEditOverlay == value) return;
+			_showLrcEditOverlay = value;
+			OnPropertyChanged("ShowLrcEditOverlay");
+		}
+	}
+
+	private RelayCommand? cancelLrcEditCommand;
+	public IRelayCommand CancelLrcEditCommand => cancelLrcEditCommand ?? (cancelLrcEditCommand = new RelayCommand(CancelLrcEdit));
+
+	private void CancelLrcEdit()
+	{
+		ShowLrcEditOverlay = false;
+		CleanupLrcEditIfEmpty();
 	}
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
@@ -3999,9 +4372,6 @@ public partial class MainViewModel : ViewModelBase
 	[ExcludeFromCodeCoverage]
 	public IRelayCommand ShowSoundEffectsPanelCommand => showSoundEffectsPanelCommand ?? (showSoundEffectsPanelCommand = new RelayCommand(ShowSoundEffectsPanel));
 
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
-	public IRelayCommand ShowSpeedPitchPanelCommand => showSpeedPitchPanelCommand ?? (showSpeedPitchPanelCommand = new RelayCommand(ShowSpeedPitchPanel));
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
@@ -4163,6 +4533,10 @@ public partial class MainViewModel : ViewModelBase
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
+	public IRelayCommand UnhideAllTracksCommand => unhideAllTracksCommand ?? (unhideAllTracksCommand = new RelayCommand(UnhideAllTracks));
+
+	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
+	[ExcludeFromCodeCoverage]
 	public IRelayCommand AddHiddenFilesDialogCommand => addHiddenFilesDialogCommand ?? (addHiddenFilesDialogCommand = new RelayCommand(AddHiddenFilesDialog));
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
@@ -4221,6 +4595,21 @@ public partial class MainViewModel : ViewModelBase
 	[ExcludeFromCodeCoverage]
 	public IRelayCommand OpenPlaylistSelectCommand => openPlaylistSelectCommand ?? (openPlaylistSelectCommand = new RelayCommand(OpenPlaylistSelect));
 
+	// Raised when "Add to playlist" is requested while a view is attached:
+	// the view shows its glass modal instead of the legacy full-page
+	// playlist_select route. Completed fires after the tracks were added.
+	public event Action? AddToPlaylistRequested;
+
+	public event Action? AddToPlaylistCompleted;
+
+	public bool AddToPlaylistViaOverlay { get; private set; }
+
+	public void CancelAddToPlaylist()
+	{
+		PendingTracksToAdd = null;
+		AddToPlaylistViaOverlay = false;
+	}
+
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
 	public IRelayCommand<PlaylistViewModel?> SelectPlaylistForAddCommand => selectPlaylistForAddCommand ?? (selectPlaylistForAddCommand = new RelayCommand<PlaylistViewModel>(SelectPlaylistForAdd));
@@ -4271,10 +4660,6 @@ public partial class MainViewModel : ViewModelBase
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
-	public IRelayCommand OpenLrcBrowserCommand => openLrcBrowserCommand ?? (openLrcBrowserCommand = new RelayCommand(OpenLrcBrowser));
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
 	public IRelayCommand OpenLrcEditCommand => openLrcEditCommand ?? (openLrcEditCommand = new RelayCommand(OpenLrcEdit));
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
@@ -4295,14 +4680,6 @@ public partial class MainViewModel : ViewModelBase
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
-	public IRelayCommand<MusicTrack?> OpenTrackBottomSheetCommand => openTrackBottomSheetCommand ?? (openTrackBottomSheetCommand = new RelayCommand<MusicTrack>(OpenTrackBottomSheet));
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
-	public IRelayCommand CloseTrackBottomSheetCommand => closeTrackBottomSheetCommand ?? (closeTrackBottomSheetCommand = new RelayCommand(CloseTrackBottomSheet));
-
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
 	public IRelayCommand<MusicTrack?> OpenTrackInfoCommand => openTrackInfoCommand ?? (openTrackInfoCommand = new RelayCommand<MusicTrack>(OpenTrackInfo));
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
@@ -4317,9 +4694,6 @@ public partial class MainViewModel : ViewModelBase
 	[ExcludeFromCodeCoverage]
 	public IRelayCommand OpenSortMenuCommand => openSortMenuCommand ?? (openSortMenuCommand = new RelayCommand(OpenSortMenu));
 
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
-	[ExcludeFromCodeCoverage]
-	public IRelayCommand ToggleOverflowMenuCommand => toggleOverflowMenuCommand ?? (toggleOverflowMenuCommand = new RelayCommand(ToggleOverflowMenu));
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.RelayCommandGenerator", "8.4.0.0")]
 	[ExcludeFromCodeCoverage]
@@ -4434,6 +4808,9 @@ public partial class MainViewModel : ViewModelBase
 
 	public void LoadTabData(string tab)
 	{
+		if (IsInitializing)
+			return;
+
 		switch (tab)
 		{
 		case "albums":
@@ -4575,15 +4952,143 @@ public partial class MainViewModel : ViewModelBase
 		{
 			OnPropertyChanged("HasNoMusic");
 		};
+		Folders.CollectionChanged += delegate
+		{
+			// "No folders yet" must appear immediately when the last folder
+			// is removed (both the standalone page and the Folders tab).
+			OnPropertyChanged("HasNoMusic");
+		};
 		FolderDetailTracks.CollectionChanged += delegate
 		{
 			OnPropertyChanged("HasNoMusic");
+			if (!_suppressFolderDetailUnifiedRefresh)
+				RefreshFolderDetailUnifiedRows();
+		};
+		FolderDetailSubfolders.CollectionChanged += delegate
+		{
+			OnPropertyChanged("HasNoMusic");
+			if (!_suppressFolderDetailUnifiedRefresh)
+				RefreshFolderDetailUnifiedRows();
 		};
 		SearchResults.CollectionChanged += delegate
 		{
 			OnPropertyChanged("HasNoMusic");
 			OnPropertyChanged("HasNoSearchResults");
+			RefreshFolderDetailUnifiedRows();
 		};
+	}
+
+	private sealed record StartupLibraryDelta(
+		int Added,
+		int Modified,
+		int Removed,
+		bool FirstEmptyLibraryInitialization,
+		bool Inconclusive)
+	{
+		public bool RequiresScan => Added > 0 || Modified > 0 || Removed > 0 || FirstEmptyLibraryInitialization || Inconclusive;
+		public static StartupLibraryDelta InconclusiveMatch() => new(0, 0, 0, false, true);
+	}
+
+	/// <summary>
+	/// Directory-metadata-only verification (never tags/artwork). An unchanged
+	/// library skips the full rescan; a changed one keeps the authoritative
+	/// incremental + conservative-prune scanner.
+	/// </summary>
+	private async Task<StartupLibraryDelta> CheckStartupLibraryDeltaAsync(CancellationToken token)
+	{
+		List<MusicTrack> persistedTracks = await Task.Run(() => _db.GetAllTracks(), token);
+		var persistedByPath = new Dictionary<string, MusicTrack>(StringComparer.OrdinalIgnoreCase);
+		foreach (var track in persistedTracks)
+		{
+			if (string.IsNullOrWhiteSpace(track.FilePath)) continue;
+			persistedByPath[NormalizeStartupPath(track.FilePath)] = track;
+		}
+
+		var currentFiles = new List<string>();
+		bool inconclusive = false;
+		var scanRoots = GetStartupScanRoots(out bool rootsInconclusive);
+		inconclusive |= rootsInconclusive;
+		if (scanRoots.Count == 0 && persistedByPath.Count > 0) inconclusive = true;
+
+		foreach (string folder in scanRoots)
+		{
+			token.ThrowIfCancellationRequested();
+			if (string.IsNullOrWhiteSpace(folder)) continue;
+			if (!Directory.Exists(folder)) { inconclusive = true; continue; }
+			try
+			{
+				foreach (string file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+				{
+					token.ThrowIfCancellationRequested();
+					if (MusicScanner.IsMusicFile(file)) currentFiles.Add(NormalizeStartupPath(file));
+				}
+			}
+			catch (OperationCanceledException) { throw; }
+			catch { inconclusive = true; } // cannot prove no changes; scanner retries safely
+		}
+
+		currentFiles = currentFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+		int added = 0, modified = 0, removed = 0;
+		foreach (string file in currentFiles)
+		{
+			if (!persistedByPath.TryGetValue(file, out var existing))
+			{
+				added++;
+				continue;
+			}
+			try
+			{
+				var info = new FileInfo(file);
+				if (!info.Exists) continue;
+				bool sizeChanged = existing.FileSize != info.Length;
+				bool timeChanged;
+				try
+				{
+					timeChanged = Math.Abs((info.LastWriteTimeUtc - DateTimeOffset.FromUnixTimeSeconds(existing.DateModified).UtcDateTime).TotalSeconds) > 2;
+				}
+				catch { timeChanged = true; }
+				if (sizeChanged || timeChanged) modified++;
+			}
+			catch { inconclusive = true; }
+		}
+
+		foreach (var path in persistedByPath.Keys)
+		{
+			if (!System.IO.File.Exists(path)) removed++;
+		}
+
+		bool firstEmptyLibraryInitialization = persistedByPath.Count == 0 && (currentFiles.Count > 0 || inconclusive);
+		return new StartupLibraryDelta(added, modified, removed, firstEmptyLibraryInitialization, inconclusive);
+	}
+
+	private IReadOnlyList<string> GetStartupScanRoots(out bool inconclusive)
+	{
+		inconclusive = false;
+		// Strictly the active managed folders: never scan a default/legacy
+		// folder when none are managed (that resurrected deleted tracks).
+		var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		foreach (var managed in _db.GetManagedFolders())
+			if (!string.IsNullOrWhiteSpace(managed.Path)) folders.Add(managed.Path);
+
+		var roots = new List<string>();
+		foreach (string folder in folders.OrderBy(path => path.Length))
+		{
+			string normalized;
+			try
+			{
+				normalized = Path.GetFullPath(folder.Trim())
+					.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+			}
+			catch { inconclusive = true; continue; }
+			if (!roots.Any(root => PathContainment.IsWithin(normalized, root))) roots.Add(normalized);
+		}
+		return roots;
+	}
+
+	private static string NormalizeStartupPath(string path)
+	{
+		try { return Path.GetFullPath(path.Trim()); }
+		catch { return path.Trim(); }
 	}
 
 	public async Task InitializeAsync(Action<string>? statusCallback = null, CancellationToken cancellationToken = default)
@@ -4607,22 +5112,63 @@ public partial class MainViewModel : ViewModelBase
 		statusCallback?.Invoke("Loading library...");
 		await Task.Run(delegate
 		{
-			_db.CleanOrphanTracks();
+			// Zero managed folders means the library is intentionally empty:
+			// purge leftovers so ghosts can never resurface. Otherwise keep the
+			// non-destructive orphan cleanup.
+			if (_db.GetManagedFolders().Count == 0)
+				_db.PurgeAllTracksAndDependents();
+			else
+				_db.CleanOrphanTracks();
 		});
 		LogHelper.LogInfo($"[StartupPerf] CleanOrphanTracks done totalMs={_startupSw.ElapsedMilliseconds}");
 		if (token.IsCancellationRequested) return;
-		statusCallback?.Invoke("Scanning folders...");
-		// One authoritative refresh/sync pass: a root that is unavailable,
-		// partially enumerated, denied, or cancelled can never authorize deletion.
-		var scanResult = await _scanner.RefreshAndSyncLibraryAsync(token);
 		InvalidateManagedTracksSnapshot();
-		LogHelper.LogInfo($"[StartupPerf] RefreshAndSyncLibraryAsync done totalMs={_startupSw.ElapsedMilliseconds}");
+		List<MusicTrack> tracksBeforeRefresh = await GetManagedTracksSnapshotAsync();
+		Dictionary<int, HashSet<int>> playlistTrackMembership = await Task.Run(SnapshotPlaylistTrackMembership);
+		if (token.IsCancellationRequested) return;
+
+		StartupLibraryDelta startupDelta;
+		try
+		{
+			startupDelta = await CheckStartupLibraryDeltaAsync(token);
+		}
+		catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+		catch (Exception ex)
+		{
+			LogHelper.LogInfo($"[StartupPerf] Startup library verification failed; syncing conservatively: {ex.Message}");
+			startupDelta = StartupLibraryDelta.InconclusiveMatch();
+		}
+
+		// Only a changed/first/inconclusive library shows the scan status and
+		// runs the authoritative refresh. An unchanged library hydrates the
+		// persisted index immediately (zero scan/tag/artwork work).
+		if (startupDelta.RequiresScan)
+		{
+			statusCallback?.Invoke(startupDelta.FirstEmptyLibraryInitialization
+				? "Scanning folders..."
+				: "Updating changed music files...");
+		}
+
+		(int Added, int Updated, int Removed) scanResult = startupDelta.RequiresScan
+			? await _scanner.RefreshAndSyncLibraryAsync(token)
+			: (0, 0, 0);
+		InvalidateManagedTracksSnapshot();
+		List<MusicTrack> activeStartupTracks = await GetManagedTracksSnapshotAsync();
+		HashSet<string> activeStartupPaths = BuildActiveTrackPathSet(activeStartupTracks);
+		HashSet<int> activeStartupTrackIds = activeStartupTracks.Select(track => track.Id).ToHashSet();
+		HashSet<int> removedStartupTrackIds = FindRemovedTrackIds(tracksBeforeRefresh, activeStartupPaths, activeStartupTrackIds);
+		if (removedStartupTrackIds.Count > 0)
+			await Task.Run(() => PurgePlaylistTrackReferences(removedStartupTrackIds, playlistTrackMembership));
+		LogHelper.LogInfo($"[StartupPerf] Library verification scan={startupDelta.RequiresScan} added={startupDelta.Added} modified={startupDelta.Modified} removed={startupDelta.Removed} totalMs={_startupSw.ElapsedMilliseconds}");
 		_logger.LogInformation(
 			"Library refresh completed: added={Added}, updated={Updated}, removed={Removed}",
 			scanResult.Added, scanResult.Updated, scanResult.Removed);
 		if (token.IsCancellationRequested) return;
-		await Task.Run(() => _scanner.BackfillDateAdded());
-		LogHelper.LogInfo($"[StartupPerf] BackfillDateAdded done totalMs={_startupSw.ElapsedMilliseconds}");
+		if (startupDelta.RequiresScan)
+		{
+			await Task.Run(() => _scanner.BackfillDateAdded());
+			LogHelper.LogInfo($"[StartupPerf] BackfillDateAdded done totalMs={_startupSw.ElapsedMilliseconds}");
+		}
 		if (token.IsCancellationRequested) return;
 		Task<(int TrackCount, int FolderCount, int FavoriteCount, int RecentPlayCount, int RecentAddCount, int MostPlayedCount)> countsTask = Task.Run(() => _db.GetAllCounts());
 		string startupSortOrder = LibrarySortOrder;
@@ -4672,9 +5218,22 @@ public partial class MainViewModel : ViewModelBase
 			{
 				ArtistImages[item.Key] = item.Value;
 			}
-			await Task.Run(() => PreloadArtistImages(preloadedArtistImages, token), token);
+			// Decode lazily when a visible artist card binds; no startup batch.
 		}
 		LogHelper.LogInfo($"[StartupPerf] PreloadArtistImages done totalMs={_startupSw.ElapsedMilliseconds}");
+		if (token.IsCancellationRequested) return;
+
+		// Build only the tab on screen; every other library tab stays lazy and
+		// is cached after its first visit (no startup multi-tab prewarm spike).
+		Task currentTabLoad = SelectedLibraryTab switch
+		{
+			"artists" => LoadArtistsAsync(),
+			"albums" => LoadAlbumsAsync(),
+			"genres" => LoadGenresAsync(),
+			"folders" => LoadFoldersAsync(token),
+			_ => Task.CompletedTask
+		};
+		await currentTabLoad;
 		if (token.IsCancellationRequested) return;
 		GC.Collect(0);
 		LoadPlaylists();
@@ -4683,44 +5242,8 @@ public partial class MainViewModel : ViewModelBase
 		UpdateQueueSummary();
 		IsInitializing = false;
 		LogHelper.LogInfo($"[StartupPerf] InitializeAsync complete totalMs={_startupSw.ElapsedMilliseconds}");
-		// Preload ONLY the first visible viewport in background right after splash closes
-		// (matches Harmonoid's instant splash screen while keeping initial views warm).
-		if (sortedTracks != null && sortedTracks.Count > 0)
-		{
-			StartTrackedBackgroundTask("InitialViewportArtPreload", async ct =>
-			{
-				var albumCards = await Task.Run(() => BuildAlbumCards(sortedTracks), ct);
-				var preloadAlbumsTask = _albumArt.PreloadAlbumArtwork(albumCards.Take(21), ct, ImageLoading.ImagePriority.Visible);
-				var preloadTracksTask = _albumArt.PreloadTrackArtwork(sortedTracks.Take(24), ct, ImageLoading.ImagePriority.Visible);
-				await Task.WhenAll(preloadAlbumsTask, preloadTracksTask);
-			});
-		}
-		// Row-thumbnail warmup runs immediately in background so the entire library is cached in RAM.
-		// MUSICPLAYER_PERFTEST_NOWARMUP=1 disables the background warmup and the
-		// artist-cache re-crop so scroll measurements are not polluted by them.
-		bool skipBackgroundWarmup = Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST_NOWARMUP") == "1";
-		if (!skipBackgroundWarmup)
-			StartTrackedBackgroundTask("WarmUpAndRefresh", ct => WarmUpAndRefreshAsync(sortedTracks, ct));
-		bool skipWallpaperWarmup = Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST_NOWALLPAPERWARMUP") == "1" ||
-			Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST_NOWARMUP") == "1";
-		if (!skipWallpaperWarmup)
-		{
-			StartTrackedBackgroundTask("WallpaperWarmupLoop", async ct =>
-			{
-				while (!ct.IsCancellationRequested)
-				{
-					await MusicPlayer.Views.SmoothScrollHelper.WaitUntilIdleForBackgroundAsync(
-						quietMs: 30000, minAgeMs: 45000, maxWaitMs: int.MaxValue, ct);
-					if (ct.IsCancellationRequested) break;
-					if (await EnsureWallpapersLoadedAsync(false, true, ct)) break;
-				}
-			});
-		}
-		// Re-crop all existing cached artist images with smart face-centered square crop.
-		// Cancelled while the user interacts, resumed when they pause — re-cropping is
-		// idempotent (already square files are skipped), so restarting stays cheap.
-		if (!skipBackgroundWarmup)
-			StartTrackedBackgroundTask("UpgradeArtistCache", ct => RunUpgradeArtistCacheAsync(ct));
+		// No eager post-splash work here: artwork and artist portraits load
+		// lazily only for cards/rows the user actually brings into view.
 	}
 
 	private bool StartTrackedBackgroundTask(string name, Func<CancellationToken, Task> operation)
@@ -4764,6 +5287,8 @@ public partial class MainViewModel : ViewModelBase
 		StopDispatcherTimer(ref _sleepTimerTicker);
 		StopDispatcherTimer(ref _themeEditBlurTimer);
 		StopDispatcherTimer(ref _lyricAdvanceTimer);
+		StopDispatcherTimer(ref _sidebarToggleUnlockTimer);
+		_isSidebarToggleBusy = false;
 		StopTransientTimers();
 		TryCancel(_sleepTimerCts);
 		TryCancel(_searchCts);
@@ -4978,66 +5503,7 @@ public partial class MainViewModel : ViewModelBase
 		Func<bool> isInteracting,
 		CancellationToken lifetimeToken,
 		int pollMs = 400)
-	{
-		using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
-		Task work;
-		try
-		{
-			work = workFactory(linked.Token) ?? Task.CompletedTask;
-		}
-		catch
-		{
-			linked.Cancel();
-			throw;
-		}
-
-		bool cancelledByWatchdog = false;
-		Task watchdog = Task.Run(async delegate
-		{
-			try
-			{
-				while (!work.IsCompleted)
-				{
-					if (lifetimeToken.IsCancellationRequested)
-					{
-						linked.Cancel();
-						break;
-					}
-					if (isInteracting())
-					{
-						cancelledByWatchdog = true;
-						linked.Cancel();
-						break;
-					}
-					await Task.Delay(pollMs, lifetimeToken).ConfigureAwait(false);
-				}
-			}
-			catch (OperationCanceledException)
-			{
-				linked.Cancel();
-			}
-		});
-
-		try
-		{
-			await work.ConfigureAwait(false);
-		}
-		catch (OperationCanceledException) when (linked.IsCancellationRequested)
-		{
-			// Cancelled by shutdown or by the watchdog.
-		}
-		finally
-		{
-			if (!work.IsCompleted)
-			{
-				try { linked.Cancel(); } catch (ObjectDisposedException) { }
-			}
-			try { await watchdog.ConfigureAwait(false); }
-			catch (OperationCanceledException) { }
-		}
-
-		return cancelledByWatchdog;
-	}
+		=> await ShellViewModel.RunCancellableWorkWithWatchdogAsync(workFactory, isInteracting, lifetimeToken, pollMs).ConfigureAwait(false);
 
 	private async Task WarmUpAndRefreshAsync(List<MusicTrack> tracks, CancellationToken cancellationToken = default)
 	{
@@ -5046,13 +5512,13 @@ public partial class MainViewModel : ViewModelBase
 		// Do not start heavy artwork extraction the moment the loading overlay
 		// disappears. Wait for the user to be idle (or for a minimum age) first.
 		await MusicPlayer.Views.SmoothScrollHelper.WaitUntilIdleForBackgroundAsync(
-			quietMs: 600, minAgeMs: 1500, maxWaitMs: 120000, cancellationToken);
+			quietMs: 600, minAgeMs: 4000, maxWaitMs: 120000, cancellationToken);
 		if (cancellationToken.IsCancellationRequested) return;
 
 		// Process the library in bounded batches so the UI thread and the decode
 		// gate are never held by an unbounded run. Each batch is cancellable and
 		// is re-run only when the user stops interacting.
-		const int batchSize = 64;
+		const int batchSize = 32;
 		for (int offset = 0; offset < tracks.Count; offset += batchSize)
 		{
 			if (cancellationToken.IsCancellationRequested) return;
@@ -5230,7 +5696,7 @@ public partial class MainViewModel : ViewModelBase
 		HomeCards.Clear();
 		HomeCards.Add(new HomeCard
 		{
-			Title = "ALL SONGS",
+			Title = "All Songs",
 			IconKey = "Icon.Songs",
 			Count = "0",
 			TargetView = "songs",
@@ -5238,7 +5704,7 @@ public partial class MainViewModel : ViewModelBase
 		});
 		HomeCards.Add(new HomeCard
 		{
-			Title = "FOLDER",
+			Title = "Folders",
 			IconKey = "Icon.Folder",
 			Count = "0",
 			TargetView = "folders",
@@ -5246,7 +5712,7 @@ public partial class MainViewModel : ViewModelBase
 		});
 		HomeCards.Add(new HomeCard
 		{
-			Title = "FAVORITE",
+			Title = "Favorites",
 			IconKey = "Icon.Favorite",
 			Count = "0",
 			TargetView = "favorites",
@@ -5254,7 +5720,7 @@ public partial class MainViewModel : ViewModelBase
 		});
 		HomeCards.Add(new HomeCard
 		{
-			Title = "RECENT PLAY",
+			Title = "Recent Play",
 			IconKey = "Icon.Recent",
 			Count = "0",
 			TargetView = "recent",
@@ -5262,7 +5728,7 @@ public partial class MainViewModel : ViewModelBase
 		});
 		HomeCards.Add(new HomeCard
 		{
-			Title = "RECENT ADD",
+			Title = "Recent Add",
 			IconKey = "Icon.RecentAdd",
 			Count = "0",
 			TargetView = "recent_add",
@@ -5270,15 +5736,40 @@ public partial class MainViewModel : ViewModelBase
 		});
 		HomeCards.Add(new HomeCard
 		{
-			Title = "MOST PLAY",
+			Title = "Most Play",
 			IconKey = "Icon.MostPlayed",
 			Count = "0",
 			TargetView = "most_played",
 			IsSupported = true
 		});
 	}
+	/// <summary>Claims the sidebar toggle slot. Returns false (silently,
+	/// without mutating anything) while a previous toggle is still
+	/// transitioning; the one-shot 260ms timer always releases it.</summary>
+	public bool TryBeginSidebarToggle()
+	{
+		if (_isSidebarToggleBusy) return false;
+		_isSidebarToggleBusy = true;
+		_sidebarToggleUnlockTimer ??= CreateSidebarToggleUnlockTimer();
+		_sidebarToggleUnlockTimer.Stop();
+		_sidebarToggleUnlockTimer.Start();
+		return true;
+	}
+
+	private DispatcherTimer CreateSidebarToggleUnlockTimer()
+	{
+		var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+		timer.Tick += (_, _) =>
+		{
+			timer.Stop();
+			_isSidebarToggleBusy = false;
+		};
+		return timer;
+	}
+
 	private void ToggleDrawer()
 	{
+		if (!TryBeginSidebarToggle()) return;
 		IsDrawerOpen = !IsDrawerOpen;
 	}
 	private void CloseDrawer()
@@ -5303,14 +5794,19 @@ public partial class MainViewModel : ViewModelBase
 			_ = System.Threading.Tasks.Task.Run(async () =>
 			{
 				await System.Threading.Tasks.Task.Delay(400).ConfigureAwait(false);
-				DispatchAsync(() => LoadLyrics(trackToLoad)).ConfigureAwait(false);
+				await DispatchAsync(() => LoadLyrics(trackToLoad)).ConfigureAwait(false);
 			});
 		}
 	}
 	private void CloseFullPlayer()
 	{
+		if (ShowLrcEditOverlay) CancelLrcEdit();
 		ShowFullPlayer = false;
 	}
+	private static bool IsFolderView(string? view) =>
+		string.Equals(view, "folder_detail", StringComparison.OrdinalIgnoreCase)
+		|| string.Equals(view, "folders", StringComparison.OrdinalIgnoreCase);
+
 	private void GoBack()
 	{
 		if (CloseTopmostOverlay())
@@ -5332,6 +5828,15 @@ public partial class MainViewModel : ViewModelBase
 		if (_viewHistory.Count > 0)
 		{
 			string target = _viewHistory.Pop();
+			// Header back is PAGE back: while inside the folder system, never
+			// land on another folder route (that bounced to Added Folders or
+			// forward into a subfolder). The breadcrumb up-arrow is the only
+			// folder-level step-up.
+			bool inFolderView = IsFolderView(CurrentView);
+			while (inFolderView && _viewHistory.Count > 0 && IsFolderView(target))
+				target = _viewHistory.Pop();
+			if (inFolderView && IsFolderView(target))
+				target = "home"; // history exhausted inside folders
 			// Collapse consecutive duplicates left by double-invocations: popping
 			// to the view we already show notifies nothing, so the back silently
 			// does nothing while a hidden detail page stays invisible (ghost page).
@@ -5349,6 +5854,12 @@ public partial class MainViewModel : ViewModelBase
 				MusicPlayer.Diagnostics.NavigationProbe.RecordHandlerStarted();
 				CurrentView = target;
 				MusicPlayer.Diagnostics.NavigationProbe.RecordViewModelStateUpdated();
+				// Returning to a folder detail: always rebind from the active
+				// folder path so a cancelled/raced load can never leave an
+				// empty "0 tracks" page with a blank breadcrumb.
+				if (string.Equals(CurrentView, "folder_detail", StringComparison.OrdinalIgnoreCase)
+					&& FolderBreadcrumbs.LastOrDefault()?.Path is { Length: > 0 } backFolderPath)
+					LoadFolderDetail(backFolderPath);
 			}
 		}
 		else if (CurrentView != "home")
@@ -5382,6 +5893,9 @@ public partial class MainViewModel : ViewModelBase
 		{
 			ShowFullPlayer = true;
 		}
+		// Leaving All Songs ends any in-tab folder drill.
+		if (!string.Equals(CurrentView, "songs", StringComparison.OrdinalIgnoreCase))
+			CloseAllSongsFolderDrill();
 		OnPropertyChanged("CanNavigateBack");
 	}
 
@@ -5389,9 +5903,9 @@ public partial class MainViewModel : ViewModelBase
 
 	public bool CloseTopmostOverlay()
 	{
-		if (ShowTrackBottomSheet)
+		if (ShowNewPlaylistOverlay)
 		{
-			ShowTrackBottomSheet = false;
+			ShowNewPlaylistOverlay = false;
 			return true;
 		}
 		if (ShowTrackInfo)
@@ -5404,16 +5918,6 @@ public partial class MainViewModel : ViewModelBase
 			ShowSortMenu = false;
 			return true;
 		}
-		if (ShowOverflowMenu)
-		{
-			ShowOverflowMenu = false;
-			return true;
-		}
-		if (IsDrawerOpen)
-		{
-			IsDrawerOpen = false;
-			return true;
-		}
 		if (ShowQueue)
 		{
 			ShowQueue = false;
@@ -5424,14 +5928,14 @@ public partial class MainViewModel : ViewModelBase
 			ShowSoundEffects = false;
 			return true;
 		}
+		if (ShowPlaylistsOverlay)
+		{
+			ShowPlaylistsOverlay = false;
+			return true;
+		}
 		if (ShowEqualizer)
 		{
 			ShowEqualizer = false;
-			return true;
-		}
-		if (ShowSpeedPitch)
-		{
-			ShowSpeedPitch = false;
 			return true;
 		}
 		if (ShowLyrics)
@@ -5487,6 +5991,15 @@ public partial class MainViewModel : ViewModelBase
 			_playback.PlayTrack(musicTrack);
 			return;
 		}
+		// Hidden rows are not in Tracks: resolve canonically by path so a
+		// dropped hidden file neither plays nor gets a duplicate inserted row.
+		var existingByPath = _db.GetTrackByPath(path);
+		if (existingByPath != null)
+		{
+			if (!existingByPath.IsHidden)
+				_playback.PlayTrack(existingByPath);
+			return;
+		}
 		try
 		{
 			using TagLib.File file = TagLib.File.Create(path);
@@ -5510,7 +6023,7 @@ public partial class MainViewModel : ViewModelBase
 				DateAdded = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
 				DateModified = new DateTimeOffset(fileInfo.LastWriteTime).ToUnixTimeSeconds()
 			};
-			_db.InsertTrack(musicTrack2);
+			_db.InsertOrIgnoreTrack(musicTrack2);
 			Tracks.Add(musicTrack2);
 			_playback.PlayTrack(musicTrack2);
 		}
@@ -5602,6 +6115,7 @@ public partial class MainViewModel : ViewModelBase
 			_db.ToggleFavorite(CurrentTrack.Id);
 			CurrentTrack.IsFavorite = !CurrentTrack.IsFavorite;
 			IsFavorite = CurrentTrack.IsFavorite;
+			ShowStatusBar(CurrentTrack.IsFavorite ? "Added to Favorites" : "Removed from Favorites", 2400);
 			UpdateHomeCardCounts();
 			if (CurrentView == "favorites")
 			{
@@ -5616,6 +6130,7 @@ public partial class MainViewModel : ViewModelBase
 		{
 			_db.ToggleFavorite(track.Id);
 			track.IsFavorite = !track.IsFavorite;
+			ShowStatusBar(track.IsFavorite ? "Added to Favorites" : "Removed from Favorites", 2400);
 			UpdateHomeCardCounts();
 			if (CurrentView == "favorites")
 			{
@@ -5639,12 +6154,12 @@ public partial class MainViewModel : ViewModelBase
 	}
 	private void ToggleSelectMode()
 	{
-		ShowOverflowMenu = false;
 		IsSelectMode = !IsSelectMode;
 	}
 	private void PlayTrack(MusicTrack? track)
 	{
 		MusicTrack track2 = track;
+		if (track2 != null && track2.IsHidden) return; // hidden items never play (shown dimmed in Folders only)
 		if (track2 != null)
 		{
 			int currentManagedThreadId = Environment.CurrentManagedThreadId;
@@ -5680,12 +6195,94 @@ public partial class MainViewModel : ViewModelBase
 		}
 	}
 
+	private string? ResolveFolderDisplayName(string? folderPath)
+	{
+		if (string.IsNullOrWhiteSpace(folderPath)) return null;
+		string? displayName = Folders.FirstOrDefault(f => string.Equals(f.Path, folderPath, StringComparison.OrdinalIgnoreCase))?.Name;
+		if (!string.IsNullOrWhiteSpace(displayName)) return displayName;
+		string trimmed = folderPath.TrimEnd('\\', '/');
+		string? fileName = Path.GetFileName(trimmed);
+		return !string.IsNullOrEmpty(fileName) ? fileName : trimmed;
+	}
+
+	/// <summary>Synchronously resets the explorer surface for a new folder
+	/// before the view becomes visible, so a stale deep breadcrumb (or stale
+	/// rows) can never flash for a frame while the async load is in flight.
+	/// Breadcrumbs are rebuilt from the already-loaded managed folders.</summary>
+	private void ResetFolderNavigationSynchronously(string folderPath)
+	{
+		// Same single-swap discipline as the publish: no per-change unified
+		// rebuilds while the stale collections are cleared (the explicit
+		// unified clear below plus one final refresh settle the frame).
+		_suppressFolderDetailUnifiedRefresh = true;
+		FolderDetailTracks.ReplaceAll(new List<MusicTrack>());
+		FolderDetailSubfolders.Clear();
+		FolderDetailVisibleSubfolders.Clear();
+		FolderDetailUnifiedRows.ReplaceAll(new List<object>());
+
+		var crumbs = new List<FolderCrumb> { new("Added Folders", null, false) };
+		string full;
+		try { full = Path.GetFullPath(folderPath).TrimEnd('\\', '/'); }
+		catch { full = folderPath.Trim().TrimEnd('\\', '/'); }
+
+		var rootFolder = Folders
+			.Where(f => !string.IsNullOrEmpty(f.Path))
+			.OrderByDescending(f => f.Path.TrimEnd('\\', '/').Length)
+			.FirstOrDefault(f =>
+			{
+				string root = f.Path.TrimEnd('\\', '/');
+				return full.Equals(root, StringComparison.OrdinalIgnoreCase)
+					|| full.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase);
+			});
+
+		if (rootFolder is not null)
+		{
+			string root = rootFolder.Path.TrimEnd('\\', '/');
+			string rootName = !string.IsNullOrWhiteSpace(rootFolder.Name) ? rootFolder.Name : Path.GetFileName(root);
+			crumbs.Add(new FolderCrumb(string.IsNullOrEmpty(rootName) ? root : rootName, root, true));
+			if (!string.Equals(root, full, StringComparison.OrdinalIgnoreCase))
+			{
+				string accum = root;
+				string relative = Path.GetRelativePath(root, full);
+				if (relative != ".")
+				{
+					foreach (string part in relative.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries))
+					{
+						accum = Path.Combine(accum, part);
+						crumbs.Add(new FolderCrumb(part, accum, true));
+					}
+				}
+			}
+		}
+		else
+		{
+			string name = Path.GetFileName(full);
+			crumbs.Add(new FolderCrumb(string.IsNullOrEmpty(name) ? full : name, full, true));
+		}
+
+		crumbs[^1] = crumbs[^1] with { IsCurrent = true };
+		FolderBreadcrumbs.Clear();
+		foreach (var crumb in crumbs) FolderBreadcrumbs.Add(crumb);
+		_suppressFolderDetailUnifiedRefresh = false;
+		RefreshFolderDetailUnifiedRows();
+	}
+
 	public void NavigateToFolder(string folderPath)
 	{
+		// Inside any folder below Added Folders, + Add Folder stays frozen.
+		CanAddFolderAtCurrentLevel = false;
+		_pendingAllSongsFolderPath = null; // standalone entry cancels any pending in-tab drill
+		ResetFolderNavigationSynchronously(folderPath);
 		var token = BeginNavigationToken();
 		if (MusicPlayer.Diagnostics.NavigationProbe.Current == null)
 			MusicPlayer.Diagnostics.NavigationProbe.BeginNavigation(CurrentView, "folder_detail", "Enter");
 		MusicPlayer.Diagnostics.NavigationProbe.RecordHandlerStarted();
+		// Publish the title synchronously BEFORE switching views: the async
+		// load used to set it only after the DB query (and without notifying
+		// CurrentTrackListTitle), leaving the header blank on first visit.
+		string? displayName = ResolveFolderDisplayName(folderPath);
+		if (!string.IsNullOrEmpty(displayName))
+			CurrentFolderName = displayName;
 		// Never record a consecutive duplicate: popping back to the view we are
 		// already on notifies nothing (silent no-op GoBack) and strands later
 		// backs — the ghost empty page. Mirrors Navigate().
@@ -5693,7 +6290,6 @@ public partial class MainViewModel : ViewModelBase
 			_viewHistory.Push(CurrentView);
 		CurrentView = "folder_detail";
 		MusicPlayer.Diagnostics.NavigationProbe.RecordViewModelStateUpdated();
-		IsDrawerOpen = false;
 		LoadFolderDetail(folderPath, token);
 		OnPropertyChanged("CanNavigateBack");
 	}
@@ -5706,7 +6302,6 @@ public partial class MainViewModel : ViewModelBase
 			_viewHistory.Push(CurrentView);
 		CurrentView = "artist_detail";
 		LogHelper.LogInfo($"NavigateToArtist: '{artistName}' prevView='{prev}' newView='{CurrentView}'");
-		IsDrawerOpen = false;
 		LoadArtistDetail(artistName);
 		OnPropertyChanged("CanNavigateBack");
 	}
@@ -5717,7 +6312,6 @@ public partial class MainViewModel : ViewModelBase
 		if (!string.Equals(CurrentView, "genre_detail", StringComparison.OrdinalIgnoreCase))
 			_viewHistory.Push(CurrentView);
 		CurrentView = "genre_detail";
-		IsDrawerOpen = false;
 		LoadGenreDetail(genre);
 		OnPropertyChanged("CanNavigateBack");
 	}
@@ -5728,24 +6322,42 @@ public partial class MainViewModel : ViewModelBase
 		if (!string.Equals(CurrentView, "album_detail", StringComparison.OrdinalIgnoreCase))
 			_viewHistory.Push(CurrentView);
 		CurrentView = "album_detail";
-		IsDrawerOpen = false;
 		LoadAlbumDetail(albumName, artistName, artSource);
 		OnPropertyChanged("CanNavigateBack");
 	}
 	private void Navigate(string page)
 	{
+		// The full-page Playlists view was removed: every legacy "playlists"
+		// navigation (sidebar, MiniPlayer, menus) now opens the floating
+		// Playlists overlay instead, without touching the back stack.
+		if (string.Equals(page, "playlists", StringComparison.OrdinalIgnoreCase))
+		{
+			ShowPlaylistsOverlay = true;
+			LoadPlaylists();
+			return;
+		}
+		// Clicking the already-active sidebar page must not reload or replay
+		// its entrance animation. "songs" also checks the tab, so clicking
+		// All Songs while on Artists still switches tabs.
+		bool alreadyOnTarget = page == "songs"
+			? CurrentView == "songs" && string.Equals(_currentTab, "songs", StringComparison.OrdinalIgnoreCase)
+			: string.Equals(CurrentView, page, StringComparison.OrdinalIgnoreCase);
+		if (alreadyOnTarget) return;
 		MusicPlayer.Views.SmoothScrollHelper.MarkInteraction();
 		var token = BeginNavigationToken();
 		if (MusicPlayer.Diagnostics.NavigationProbe.Current == null)
 			MusicPlayer.Diagnostics.NavigationProbe.BeginNavigation(CurrentView, page, "Enter");
 		MusicPlayer.Diagnostics.NavigationProbe.RecordHandlerStarted();
-		if (!string.Equals(CurrentView, page, StringComparison.OrdinalIgnoreCase))
+		// Moving between folder surfaces (Added Folders ↔ a subfolder) is a
+		// hierarchy step, not a page navigation: never push it onto the
+		// page-back stack (the breadcrumb up-arrow handles folder levels).
+		if (!string.Equals(CurrentView, page, StringComparison.OrdinalIgnoreCase)
+			&& !(IsFolderView(CurrentView) && IsFolderView(page)))
 		{
 			_viewHistory.Push(CurrentView);
 		}
 		CurrentView = page;
 		MusicPlayer.Diagnostics.NavigationProbe.RecordViewModelStateUpdated();
-		IsDrawerOpen = false;
 		ShowSettings = page == "settings";
 		switch (page)
 		{
@@ -5803,12 +6415,6 @@ public partial class MainViewModel : ViewModelBase
 				LoadLibrary();
 			}
 			break;
-		case "playlists":
-			if (!IsInitializing && Playlists.Count == 0)
-			{
-				LoadPlaylists();
-			}
-			break;
 		case "theme":
 			LoadWallpapers();
 			break;
@@ -5824,10 +6430,6 @@ public partial class MainViewModel : ViewModelBase
 	{
 		IsDrawerOpen = false;
 		ShowSoundEffects = !ShowSoundEffects;
-	}
-	private void ShowSpeedPitchPanel()
-	{
-		ShowSpeedPitch = !ShowSpeedPitch;
 	}
 	private void ShowLyricsPanel()
 	{
@@ -5915,6 +6517,48 @@ public partial class MainViewModel : ViewModelBase
 		LoadPlaylists();
 		ShowStatusBar($"Removed '{track.Title}' from playlist");
 	}
+
+	public Task<List<MusicTrack>> GetPlaylistDetailAddableTracksAsync()
+	{
+		int playlistId = CurrentPlaylistId;
+		var existingIds = PlaylistDetailTracks.Select(track => track.Id).ToHashSet();
+		return Task.Run(() =>
+		{
+			if (playlistId <= 0) return new List<MusicTrack>();
+			return _db.GetAllTracks()
+				.Where(track => !existingIds.Contains(track.Id))
+				.OrderBy(track => track.Title, StringComparer.CurrentCultureIgnoreCase)
+				.ToList();
+		});
+	}
+
+	public int AddTracksToCurrentPlaylist(IEnumerable<MusicTrack> tracks)
+	{
+		if (CurrentPlaylistId <= 0) return 0;
+
+		var existingTracks = _db.GetPlaylistTracks(CurrentPlaylistId);
+		var existingIds = existingTracks.Select(track => track.Id).ToHashSet();
+		int position = existingTracks.Count;
+		int added = 0;
+		foreach (var track in tracks)
+		{
+			if (track == null || !existingIds.Add(track.Id)) continue;
+			_db.AddTrackToPlaylist(CurrentPlaylistId, track.Id, position);
+			track.TrackNumber = position + 1;
+			PlaylistDetailTracks.Add(track);
+			position++;
+			added++;
+		}
+
+		if (added == 0) return 0;
+		PlaylistDetailTrackCount = PlaylistDetailTracks.Count;
+		OnPropertyChanged("PlaylistDetailTrackCount");
+		RefreshPlaylistDetailMeta();
+		LoadPlaylists();
+		ShowStatusBar($"Added {added} song{(added == 1 ? "" : "s")} to '{CurrentPlaylistName}'");
+		return added;
+	}
+
 	private async Task AddManagedFolderAsync()
 	{
 		OpenFolderDialog openFolderDialog = new OpenFolderDialog
@@ -5945,9 +6589,7 @@ public partial class MainViewModel : ViewModelBase
 			LastScanDate = 0L
 		};
 		_db.AddManagedFolder(folder);
-		StatusBarMessage = $"Scanning folder: {text}...";
-		IsStatusBarVisible = true;
-		IsStatusBarHiddenLinkVisible = false;
+		ShowStatusBarLoading($"Scanning folder: {text}...");
 		try
 		{
 			await _scanner.ScanFolderAsync(folderPath);
@@ -5960,20 +6602,11 @@ public partial class MainViewModel : ViewModelBase
 		catch (Exception ex)
 		{
 			_logger.LogError(ex, "Failed to scan folder: {Folder}", folderPath);
-			StatusBarMessage = "Scan failed";
+			ShowStatusBarLoading("Scan failed");
 			MessageBox.Show("Failed to scan folder:\n" + ex.Message, "Scan Error", MessageBoxButton.OK, MessageBoxImage.Hand);
 		}
-		LoadFolders();
 		LoadLibraryFull();
-		StatusBarMessage = "Done";
-		var doneTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-		doneTimer.Tick += (_, _) =>
-		{
-			doneTimer.Stop();
-			IsStatusBarVisible = false;
-			IsStatusBarHiddenLinkVisible = false;
-		};
-		doneTimer.Start();
+		ShowStatusBar("Done", 1500);
 		UpdateHomeCardCounts();
 	}
 	private async Task RemoveManagedFolder(FolderItem? folder)
@@ -5983,52 +6616,51 @@ public partial class MainViewModel : ViewModelBase
 		{
 			return;
 		}
+
+		InvalidateManagedTracksSnapshot();
+		List<MusicTrack> tracksBeforeRemoval = await GetManagedTracksSnapshotAsync();
+		List<MusicTrack> removedTracks = new List<MusicTrack>();
 		try
 		{
-			await Task.Run(delegate
-			{
-				_db.RemoveManagedFolder(folder2.Id);
-				_db.CleanOrphanTracks();
-			});
+			removedTracks = await Task.Run(() => _db.RemoveManagedFolderAndCleanTracks(folder2.Id));
 		}
 		catch (Exception exception)
 		{
 			_logger.LogError(exception, "Failed to remove managed folder: {Folder}", folder2.Name);
+			ShowStatusBar("Failed to remove folder from the library", 3500);
+			return;
 		}
-		// always clean any queued tracks that belonged to the removed folder
-		try
-		{
-			var q = _playback.Engine.Queue.ToList();
-			for (int i = q.Count - 1; i >= 0; i--)
-			{
-				if (!string.IsNullOrEmpty(q[i].FilePath) && PathContainment.IsWithin(q[i].FilePath, folder2.Path))
-					_playback.Engine.RemoveFromQueue(i);
-			}
-			RefreshQueue();
-			SaveQueueState();
-		}
-		catch { }
-		// if the current track was in the deleted folder, or the library is now empty, clear the player completely
-		bool isCurrentInDeletedFolder = CurrentTrack != null && !string.IsNullOrEmpty(CurrentTrack.FilePath) && CurrentTrack.FilePath.StartsWith(folder2.Path, StringComparison.OrdinalIgnoreCase);
-		int remainingCount = 0;
-		try { remainingCount = _db.GetManagedFolderTrackCount(); } catch { }
-		if (isCurrentInDeletedFolder || remainingCount == 0)
-		{
-			try { _playback.Engine.Stop(); } catch { }
-			try { _playback.Engine.ClearQueue(); } catch { }
-			CurrentTrack = null;
-			IsPlaying = false;
-			Position = TimeSpan.Zero;
-			Duration = TimeSpan.Zero;
-		}
-		LoadFolders();
+
+		InvalidateManagedTracksSnapshot();
+		List<MusicTrack> activeTracks = await GetManagedTracksSnapshotAsync();
+		HashSet<string> activePaths = BuildActiveTrackPathSet(activeTracks);
+		HashSet<int> activeTrackIds = activeTracks.Select(track => track.Id).ToHashSet();
+		HashSet<int> removedTrackIds = FindRemovedTrackIds(tracksBeforeRemoval, activePaths, activeTrackIds);
+		removedTrackIds.UnionWith(removedTracks.Select(track => track.Id));
+
+		await DispatchAsync(() => PurgeInactiveTrackReferences(activePaths, removedTrackIds));
+		RefreshTrackSurfacesAfterLibraryChange();
+	}
+
+	/// <summary>One shared refresh for every track-backed surface after the
+	/// library changes: tabs, Favorites/Recent Play/Recent Add/Most Play (they
+	/// are not part of LoadLibraryFull) and the Home counters.</summary>
+	public void RefreshTrackSurfacesAfterLibraryChange()
+	{
 		LoadLibraryFull();
-		LoadPlaylists();
+		LoadFavoriteTracks();
+		LoadRecentPlayTracks();
+		LoadRecentAddTracks();
+		LoadMostPlayedTracks();
 		UpdateHomeCardCounts();
+		// Folder empty states and the playlist area react immediately.
+		OnPropertyChanged("HasNoMusic");
+		OnPropertyChanged("HasNoSearchResults");
 	}
 	private void NavigateToPlaylists()
 	{
-		Navigate("playlists");
+		ShowPlaylistsOverlay = true;
+		LoadPlaylists();
 	}
 	private void ToggleSearch()
 	{
@@ -6058,7 +6690,7 @@ public partial class MainViewModel : ViewModelBase
 			return;
 		}
 		string q = SearchQuery.Trim();
-		List<MusicTrack> items = currentViewSource.Where((MusicTrack t) => (!string.IsNullOrEmpty(t.Title) && t.Title.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Artist) && t.Artist.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Album) && t.Album.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
+		List<MusicTrack> items = currentViewSource.Where((MusicTrack t) => (!string.IsNullOrEmpty(t.Title) && t.Title.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Artist) && t.Artist.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Album) && t.Album.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Genre) && t.Genre.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
 		SearchResults.ReplaceAll(items);
 		OnPropertyChanged("DisplayedTracks");
 		NotifyAllDedicatedDisplayedTracks();
@@ -6081,15 +6713,26 @@ public partial class MainViewModel : ViewModelBase
 	{
 		if (!string.IsNullOrWhiteSpace(name))
 		{
+			string normalizedName = name.Trim();
+			if (_db.GetAllPlaylists().Any(playlist =>
+				string.Equals(playlist.Name.Trim(), normalizedName, StringComparison.OrdinalIgnoreCase)))
+			{
+				ShowStatusBar("Playlist name already exists");
+				return;
+			}
+
 			_db.InsertPlaylist(new Playlist
 			{
-				Name = name,
+				Name = normalizedName,
 				DateCreated = DateTime.Now.ToBinary(),
 				DateModified = DateTime.Now.ToBinary()
 			});
 			LoadPlaylists();
+			ShowStatusBar("Playlist created", 2400);
 		}
 	}
+
+	public List<Playlist> GetPlaylistNameValidationSnapshot() => _db.GetAllPlaylists();
 	private void AddToQueue(MusicTrack? track)
 	{
 		if (track != null)
@@ -6282,12 +6925,23 @@ public partial class MainViewModel : ViewModelBase
 		try
 		{
 			List<MusicTrack> saved = _db.GetQueue();
-			if (saved == null || saved.Count == 0) return;
-			_playback.Engine.SetQueue(saved, -1);
-			Queue.ReplaceAll(saved);
-			LogHelper.LogInfo($"[Queue] Restored {saved.Count} tracks from database");
+			if (saved.Count == 0)
+			{
+				_playback.Engine.ClearQueue();
+				Queue.Clear();
+			}
+			else
+			{
+				_playback.Engine.SetQueue(saved, -1);
+				Queue.ReplaceAll(saved);
+				LogHelper.LogInfo($"[Queue] Restored {saved.Count} tracks from database");
+			}
+			SaveQueueState();
 		}
-		catch { }
+		catch (Exception ex)
+		{
+			_logger.LogError(ex, "Failed to restore and sanitize the playback queue");
+		}
 	}
 
 	private void RefreshQueue()
@@ -6397,6 +7051,7 @@ public partial class MainViewModel : ViewModelBase
 		ReverbEnabled = _db.GetSettingBool("pref_reverb_enabled");
 		LoudnessEnabled = _db.GetSettingBool("pref_loudness_enabled");
 		LoudnessGain = _db.GetSettingFloat("pref_loudness_gain", 6f);
+		PreampDb = _db.GetSettingFloat("pref_eq_preamp", 0f);
 		_playback.Engine.Volume = Volume / 100f;
 		_playback.Engine.Balance = Balance;
 		_playback.Engine.Speed = Speed;
@@ -6412,6 +7067,7 @@ public partial class MainViewModel : ViewModelBase
 		_playback.Engine.ReverbEnabled = ReverbEnabled;
 		_playback.Engine.LoudnessEnabled = LoudnessEnabled;
 		_playback.Engine.LoudnessGain = LoudnessGain;
+		_playback.Engine.PreampDb = PreampDb;
 		_playback.Engine.ActiveSoundEffect = (SoundEffectType)CurrentSoundEffect;
 		if (_settings.OutputDevice >= 0)
 		{
@@ -6611,7 +7267,7 @@ public partial class MainViewModel : ViewModelBase
 		_playback.Engine.ReplaySong = _settings.ReplaySong;
 	}
 
-public void LoadLibrary() => _ = LoadLibraryAsync();
+public void LoadLibrary() => _ = LoadLibraryTabsAsync(includePlaylists: false);
 
 public async Task LoadLibraryAsync()
 {
@@ -6651,15 +7307,6 @@ public async Task LoadLibraryAsync()
 			if (MusicPlayer.Diagnostics.NavigationProbe.Enabled)
 				LogHelper.LogInfo($"[DISPLAYED-TRACKS-STEP] step=1-ReplaceAllAndDisplayedTracks count={tracks.Count}");
 		});
-
-		// Defer thumbnail preloading to background idle time to prevent GC and UI thread contention
-		StartTrackedBackgroundTask("WarmUpLibraryArt", async ct =>
-		{
-			await MusicPlayer.Views.SmoothScrollHelper.WaitUntilIdleForBackgroundAsync(
-				quietMs: 1500, minAgeMs: 2000, maxWaitMs: 60000, ct);
-			if (ct.IsCancellationRequested) return;
-			await _albumArt.WarmUpArtCacheAsync(tracks.Take(128), ct);
-		});
 	}
 	catch (Exception ex)
 	{
@@ -6673,16 +7320,28 @@ public async Task LoadLibraryAsync()
 
 public void LoadLibraryFull()
 {
-	// The library changed (scan, hide/unhide, settings): the shared snapshot
-	// has to be dropped so the tab loaders do not publish stale data.
+	_ = LoadLibraryTabsAsync(includePlaylists: true);
+}
+
+private async Task LoadLibraryTabsAsync(bool includePlaylists)
+{
+	// All library views share one fresh snapshot so a completed load can never
+	// leave a first-visit tab waiting on a later navigation-triggered query.
 	InvalidateManagedTracksSnapshot();
-	_ = LoadLibraryAsync();
-	_ = LoadAlbumsAsync();
 	_preloadedArtistResult = null;
-	_ = LoadArtistsAsync();
-	_ = LoadGenresAsync();
-	_ = LoadFoldersAsync();
-	_ = LoadPlaylistsAsync();
+
+	var loads = new List<Task>
+	{
+		LoadLibraryAsync(),
+		LoadAlbumsAsync(),
+		LoadArtistsAsync(),
+		LoadGenresAsync(),
+		LoadFoldersAsync()
+	};
+	if (includePlaylists)
+		loads.Add(LoadPlaylistsAsync());
+
+	await Task.WhenAll(loads);
 }
 
 private readonly object _managedTracksSnapshotGate = new();
@@ -6709,6 +7368,170 @@ private void InvalidateManagedTracksSnapshot()
 	lock (_managedTracksSnapshotGate)
 	{
 		_managedTracksSnapshotTask = null;
+	}
+}
+
+private string? NormalizeTrackPath(string? filePath)
+{
+	if (string.IsNullOrWhiteSpace(filePath))
+		return null;
+
+	try
+	{
+		return Path.GetFullPath(filePath.Trim())
+			.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+	}
+	catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+	{
+		_logger.LogWarning(ex, "Ignoring invalid track path while pruning stale library data");
+		return null;
+	}
+}
+
+private HashSet<string> BuildActiveTrackPathSet(IEnumerable<MusicTrack> tracks)
+{
+	var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+	foreach (var track in tracks)
+	{
+		string? path = NormalizeTrackPath(track.FilePath);
+		if (path != null)
+			paths.Add(path);
+	}
+
+	return paths;
+}
+
+private HashSet<int> FindRemovedTrackIds(
+	IEnumerable<MusicTrack> previousTracks,
+	HashSet<string> activePaths,
+	HashSet<int> activeTrackIds)
+{
+	var removedTrackIds = new HashSet<int>();
+	foreach (var track in previousTracks)
+	{
+		string? path = NormalizeTrackPath(track.FilePath);
+		if (!activeTrackIds.Contains(track.Id) || path == null || !activePaths.Contains(path))
+			removedTrackIds.Add(track.Id);
+	}
+
+	return removedTrackIds;
+}
+
+private Dictionary<int, HashSet<int>> SnapshotPlaylistTrackMembership()
+{
+	var memberships = new Dictionary<int, HashSet<int>>();
+	foreach (var playlist in _db.GetAllPlaylists())
+		memberships[playlist.Id] = _db.GetPlaylistTracks(playlist.Id)
+			.Select(track => track.Id)
+			.ToHashSet();
+	return memberships;
+}
+
+private void PurgePlaylistTrackReferences(
+	IEnumerable<int> removedTrackIds,
+	IReadOnlyDictionary<int, HashSet<int>> playlistTrackMembership)
+{
+	HashSet<int> trackIds = removedTrackIds.ToHashSet();
+	if (trackIds.Count == 0)
+		return;
+
+	var affectedMemberships = playlistTrackMembership
+		.SelectMany(membership => membership.Value
+			.Where(trackId => trackIds.Contains(trackId))
+			.Select(trackId => (membership.Key, TrackId: trackId)))
+		.ToArray();
+	if (affectedMemberships.Length == 0)
+		return;
+
+	_db.ExecuteInTransaction(() =>
+	{
+		foreach (var membership in affectedMemberships)
+			_db.RemoveTrackFromPlaylist(membership.Key, membership.TrackId);
+	});
+}
+
+private bool IsActiveTrack(MusicTrack track, HashSet<string> activePaths, HashSet<int> removedTrackIds)
+{
+	if (removedTrackIds.Contains(track.Id))
+		return false;
+
+	string? path = NormalizeTrackPath(track.FilePath);
+	return path != null && activePaths.Contains(path);
+}
+
+private void KeepOnlyActiveTracks(
+	BulkObservableCollection<MusicTrack> collection,
+	HashSet<string> activePaths,
+	HashSet<int> removedTrackIds)
+{
+	var activeTracks = collection
+		.Where(track => IsActiveTrack(track, activePaths, removedTrackIds))
+		.ToList();
+	if (activeTracks.Count != collection.Count)
+		collection.ReplaceAll(activeTracks);
+}
+
+private void PurgeInactiveTrackReferences(HashSet<string> activePaths, HashSet<int> removedTrackIds)
+{
+	foreach (var collection in new[]
+	{
+		Tracks,
+		Artists,
+		Albums,
+		Genres,
+		FavoriteTracks,
+		RecentPlayTracks,
+		RecentAddTracks,
+		MostPlayedTracks,
+		SearchResults,
+		ArtistDetailTracks,
+		AlbumDetailTracks,
+		GenreDetailTracks,
+		FolderDetailTracks,
+		FilteredArtists,
+		FilteredAlbums,
+		FilteredGenres,
+		PlaylistDetailTracks,
+		PlaylistEditTracks,
+		Queue
+	})
+	{
+		KeepOnlyActiveTracks(collection, activePaths, removedTrackIds);
+	}
+
+	if (PendingTracksToAdd != null)
+		PendingTracksToAdd.RemoveAll(track => !IsActiveTrack(track, activePaths, removedTrackIds));
+
+	var engineQueue = _playback.Engine.Queue.ToList();
+	for (int index = engineQueue.Count - 1; index >= 0; index--)
+	{
+		if (!IsActiveTrack(engineQueue[index], activePaths, removedTrackIds))
+			_playback.Engine.RemoveFromQueue(index);
+	}
+
+	var engineCurrentTrack = _playback.Engine.CurrentTrack;
+	if ((CurrentTrack != null && !IsActiveTrack(CurrentTrack, activePaths, removedTrackIds)) ||
+		(engineCurrentTrack != null && !IsActiveTrack(engineCurrentTrack, activePaths, removedTrackIds)))
+	{
+		_playback.Engine.Stop();
+		CurrentTrack = null;
+		IsPlaying = false;
+		Position = TimeSpan.Zero;
+		Duration = TimeSpan.Zero;
+		LoadLyrics(null);
+	}
+
+	PlaylistDetailTrackCount = PlaylistDetailTracks.Count;
+	RefreshPlaylistDetailMeta();
+	RefreshQueue();
+	try
+	{
+		SaveQueueState();
+	}
+	catch (Exception ex)
+	{
+		_logger.LogError(ex, "Failed to persist the cleaned playback queue");
+		ShowStatusBar("Failed to save the cleaned playback queue", 5000);
 	}
 }
 
@@ -6810,39 +7633,25 @@ private async Task LoadArtistsAsync()
 			}
 			OnPropertyChanged("ArtistImages");
 		});
-		var undecoded = result.CachedImages
-			.Where(kv => !string.IsNullOrWhiteSpace(kv.Value) && !ArtistImageCache.ContainsKey(kv.Key))
-			.ToList();
-		if (undecoded.Count > 0)
-		{
-			await Task.Run(() => PreloadArtistImages(undecoded));
-		}
+		// Visible AsyncArtistImage cards resolve portraits lazily; no batch
+		// decode of every artist path on first tab visit.
 		// Sort BEFORE inserting (single pass) and fill progressively so the
 		// WrapPanel never realizes all artist tiles inside one frame.
 		int sortVersion = LibrarySortVersion;
 		string sortOrder = LibrarySortOrder;
 		bool sortDescending = IsLibrarySortDescending;
-		var swSort = System.Diagnostics.Stopwatch.StartNew();
 		List<MusicTrack> sortedArtists = await Task.Run(() => result.Items.Count >= 2
 			? SortItems(result.Items, LibrarySortCollection.Artists, sortOrder, sortDescending).ToList()
 			: result.Items);
-		long sortMs = swSort.ElapsedMilliseconds;
 		LogSortTrace("artists", sortedArtists, sortOrder, sortDescending);
-		var swFill = System.Diagnostics.Stopwatch.StartNew();
 		await ReplaceAllChunkedAsync(Artists, sortedArtists);
 		if (LibrarySortVersion != sortVersion) ApplyLibrarySortForScope("artists");
 		MarkLibrarySortApplied("artists");
 		RefilterLoadedCollection(Artists, "artists");
-		long fillMs = swFill.ElapsedMilliseconds;
 		PerfTabData("artists", Artists.Count);
 		OnPropertyChanged("HasNoMusic");
-		var swKick = System.Diagnostics.Stopwatch.StartNew();
-		bool skipArtistFetch = Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST_NOARTISTWARMUP") == "1" ||
-			Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST_NOWARMUP") == "1";
-		if (!skipArtistFetch)
-			StartTrackedBackgroundTask("FetchMissingArtistImages", ct => FetchMissingArtistImagesAsync(result.Items, ct));
-		if (Environment.GetEnvironmentVariable("MUSICPLAYER_PERFTEST") == "1")
-			LogHelper.LogInfo($"TAB-ARTISTS sortMs={sortMs} fillMs={fillMs} fetchKickMs={swKick.ElapsedMilliseconds}");
+		// No eager fetch across off-screen artists: AsyncArtistImage requests
+		// only the visible cards and the resolved portrait becomes permanent.
 	}
 	catch (Exception ex)
 	{
@@ -6979,7 +7788,6 @@ private async Task LoadArtistsAsync()
 	}
 
 	private int _artistImagesNotifyQueued;
-	private const int ArtistImageCacheSoftLimit = 192;
 
 	/// <summary>
 	/// Coalesces image-completion notifications into one per dispatcher turn.
@@ -6996,6 +7804,7 @@ private async Task LoadArtistsAsync()
 		{
 			Interlocked.Exchange(ref _artistImagesNotifyQueued, 0);
 			OnPropertyChanged(nameof(ArtistImages));
+			OnPropertyChanged(nameof(CurrentArtistName));
 			return;
 		}
 
@@ -7003,26 +7812,21 @@ private async Task LoadArtistsAsync()
 		{
 			Interlocked.Exchange(ref _artistImagesNotifyQueued, 0);
 			OnPropertyChanged(nameof(ArtistImages));
+			// ArtistDetailCircle binds CurrentArtistName (full-res), not
+			// ArtistImages: without this its binding never re-evaluates after
+			// the async decode, leaving the placeholder until the next visit.
+			OnPropertyChanged(nameof(CurrentArtistName));
 		}), DispatcherPriority.Background);
 	}
 
 	/// <summary>
-	/// Keeps the unbounded artist image dictionary from growing with every artist
-	/// ever displayed. Eviction is deliberately approximate (no LRU bookkeeping):
-	/// a miss simply re-reads the disk/memory cache, while an unbounded map kept
-	/// every decoded bitmap alive for the whole session.
+	/// Resolved artist portraits are permanent for the session: scrolling
+	/// off-screen and back must be a synchronous cache hit, never a reload.
+	/// This hook stays for existing callers but intentionally evicts nothing.
 	/// </summary>
 	public void TrimArtistImageCache(string? keepKey = null)
 	{
-		if (ArtistImageCache.Count <= ArtistImageCacheSoftLimit) return;
-
-		int target = ArtistImageCacheSoftLimit * 3 / 4;
-		foreach (string key in ArtistImageCache.Keys)
-		{
-			if (ArtistImageCache.Count <= target) break;
-			if (keepKey != null && string.Equals(key, keepKey, StringComparison.OrdinalIgnoreCase)) continue;
-			ArtistImageCache.TryRemove(key, out _);
-		}
+		_ = keepKey;
 	}
 
 	private void PreloadArtistImages(List<KeyValuePair<string, string>> cachedImages, CancellationToken cancellationToken = default)
@@ -7032,7 +7836,7 @@ private async Task LoadArtistsAsync()
 			var coord = ImageLoading.ImageLoadingCoordinator.Instance;
 			Parallel.ForEach(cachedImages, new ParallelOptions
 			{
-				MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
+				MaxDegreeOfParallelism = 2,
 				CancellationToken = cancellationToken
 			}, item =>
 			{
@@ -7050,6 +7854,7 @@ private async Task LoadArtistsAsync()
 							if (!string.IsNullOrEmpty(key))
 							{
 								coord.MemoryCache.Set(key, ImageLoading.ImageKind.Artist, ImageLoading.ImageQuality.Medium, bi);
+								coord.RememberArtistArtwork(item.Key, bi); // permanent; survives LRU/scroll
 							}
 						}
 					}
@@ -7294,24 +8099,112 @@ private async Task LoadArtistsAsync()
 		try
 		{
 			MusicPlayer.Diagnostics.NavigationProbe.RecordDataLoadStarted("folder_detail");
-			List<MusicTrack> tracks = await Task.Run(() =>
+			var loaded = await Task.Run(() =>
 			{
-				if (token.IsCancellationRequested) return new List<MusicTrack>();
-				return _db.GetFolderTracks(folderPath2).ToList();
+				if (token.IsCancellationRequested)
+					return (Tracks: new List<MusicTrack>(), Folders: new List<FolderItem>(), Crumbs: new List<FolderCrumb>(), CanAdd: true);
+
+				// Explorer semantics: this level only; subfolders are listed
+				// separately instead of being flattened into the track list.
+				string full = Path.GetFullPath(folderPath2).TrimEnd('\\', '/');
+				List<MusicTrack> immediate = _db.GetFolderTracks(folderPath2, includeHidden: ShowHiddenInFolders)
+					.Where(track =>
+					{
+						try
+						{
+							string dir = Path.GetFullPath(Path.GetDirectoryName(track.FilePath) ?? string.Empty).TrimEnd('\\', '/');
+							return string.Equals(dir, full, StringComparison.OrdinalIgnoreCase);
+						}
+						catch { return false; }
+					})
+					.ToList();
+
+				var subfolders = new List<FolderItem>();
+				try
+				{
+					foreach (string directory in Directory.EnumerateDirectories(folderPath2)
+						.OrderBy(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase))
+					{
+						subfolders.Add(new FolderItem { Name = Path.GetFileName(directory), Path = directory, IsManaged = false });
+					}
+				}
+				catch { }
+
+				var crumbs = new List<FolderCrumb> { new("Added Folders", null, false) };
+				// Folder Details is always below the Added Folders root, so
+				// adding a new library root is frozen at every level here.
+				bool canAdd = false;
+				var managedRoot = _db.GetManagedFolders()
+					.Where(f => !string.IsNullOrEmpty(f.Path)
+						&& (full.Equals(f.Path.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+							|| full.StartsWith(f.Path.TrimEnd('\\', '/') + "\\", StringComparison.OrdinalIgnoreCase)))
+					.OrderByDescending(f => f.Path.TrimEnd('\\', '/').Length)
+					.FirstOrDefault();
+				string? root = managedRoot?.Path?.TrimEnd('\\', '/');
+				if (root is not null)
+				{
+					string rootName = !string.IsNullOrWhiteSpace(managedRoot?.Name) ? managedRoot!.Name : Path.GetFileName(root);
+					crumbs.Add(new FolderCrumb(string.IsNullOrEmpty(rootName) ? root : rootName, root, true));
+					string relative = Path.GetRelativePath(root, full);
+					string accum = root;
+					if (relative != ".")
+					{
+						string[] parts = relative.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+						foreach (string part in parts)
+						{
+							accum = Path.Combine(accum, part);
+							crumbs.Add(new FolderCrumb(part, accum, true));
+						}
+					}
+				}
+				else
+				{
+					string name = Path.GetFileName(full);
+					crumbs.Add(new FolderCrumb(string.IsNullOrEmpty(name) ? full : name, full, true));
+				}
+				crumbs[^1] = crumbs[^1] with { IsCurrent = true };
+				return (Tracks: immediate, Folders: subfolders, Crumbs: crumbs, CanAdd: canAdd);
 			}, token);
 			if (token.IsCancellationRequested) return;
-			MusicPlayer.Diagnostics.NavigationProbe.RecordDataLoadCompleted("folder_detail", tracks.Count);
-			string folderName = Path.GetFileName(folderPath2);
-			if (string.IsNullOrEmpty(folderName))
-			{
-				folderName = folderPath2;
-			}
+			MusicPlayer.Diagnostics.NavigationProbe.RecordDataLoadCompleted("folder_detail", loaded.Tracks.Count);
+			// Prefer the same synchronous display name (Folders item name);
+			// never overwrite it with a bare file-name segment.
+			string folderName = ResolveFolderDisplayName(folderPath2) ?? folderPath2;
 			await DispatchAsync(delegate
 			{
 				if (token.IsCancellationRequested) return;
 				MusicPlayer.Diagnostics.NavigationProbe.RecordCollectionPublishStarted("folder_detail");
-				CurrentFolderName = folderName;
-				FolderDetailTracks.ReplaceAll(tracks);
+				// One atomic swap: suppress per-change unified-row rebuilds
+				// while tracks/subfolders/crumbs are replaced, refresh the
+				// unified rows once, then (for an in-tab drill) flip the
+				// Folders-tab display source — all in this single dispatcher
+				// operation, before any render/layout pass can run.
+				_suppressFolderDetailUnifiedRefresh = true;
+				try
+				{
+					CurrentFolderName = folderName;
+					FolderDetailTracks.ReplaceAll(loaded.Tracks);
+					FolderDetailSubfolders.Clear();
+					foreach (var subfolder in loaded.Folders) FolderDetailSubfolders.Add(subfolder);
+					FolderBreadcrumbs.Clear();
+					foreach (var crumb in loaded.Crumbs) FolderBreadcrumbs.Add(crumb);
+				}
+				finally
+				{
+					_suppressFolderDetailUnifiedRefresh = false;
+				}
+				RefreshFolderDetailUnifiedRows();
+				CanAddFolderAtCurrentLevel = loaded.CanAdd;
+				if (_pendingAllSongsFolderPath is { Length: > 0 } pendingPath
+					&& string.Equals(pendingPath, folderPath2, StringComparison.OrdinalIgnoreCase)
+					&& string.Equals(CurrentView, "songs", StringComparison.OrdinalIgnoreCase))
+				{
+					_pendingAllSongsFolderPath = null;
+					_allSongsFolderPath = pendingPath;
+					OnPropertyChanged(nameof(AllSongsFolderPath));
+					OnPropertyChanged(nameof(IsAllSongsFolderDrilled));
+					OnPropertyChanged(nameof(FoldersTabDisplayItems));
+				}
 				MusicPlayer.Diagnostics.NavigationProbe.RecordCollectionPublishCompleted("folder_detail");
 			});
 		}
@@ -7411,6 +8304,7 @@ private async Task LoadArtistsAsync()
 		for (int i = 0; i < tracks.Count; i++)
 			tracks[i].TrackNumber = i + 1;
 		GenreDetailTracks.ReplaceAll(tracks);
+		OnPropertyChanged("GenreDetailDurationText");
 	}
 
 	private void LoadAlbumDetail(string albumName, string artistName, MusicTrack? artSource = null) => _ = LoadAlbumDetailAsync(albumName, artistName, artSource);
@@ -7528,7 +8422,6 @@ private async Task LoadArtistsAsync()
 	{
 		_viewHistory.Push(CurrentView);
 		CurrentView = "playlist_detail";
-		IsDrawerOpen = false;
 		LoadPlaylistDetail(playlistId, playlistName);
 		OnPropertyChanged("CanNavigateBack");
 	}
@@ -7837,6 +8730,12 @@ private async Task LoadArtistsAsync()
 		{
 			return;
 		}
+		// Same sign convention as WinUI: a positive offset delays the lyrics
+		// (the effective position lags the playback position).
+		if (LyricsSpeedOffset != 0.0)
+		{
+			pos -= TimeSpan.FromSeconds(LyricsSpeedOffset);
+		}
 		int num = CurrentLyricIndex;
 		for (int num2 = Lyrics.Count - 1; num2 >= 0; num2--)
 		{
@@ -7927,7 +8826,7 @@ private async Task LoadArtistsAsync()
 	}
 
 	private static readonly string[] LibrarySortScopes =
-		["songs", "artists", "albums", "genres", "folders", "favorites", "recent_play", "recent_add", "most_played"];
+		["songs", "artists", "albums", "genres", "folders", "favorites", "recent_play", "recent_add", "most_played", "folder_detail"];
 
 	private readonly HashSet<string> _pendingLibrarySorts = new(StringComparer.Ordinal);
 
@@ -7996,6 +8895,7 @@ private async Task LoadArtistsAsync()
 			case "recent_play": return SortCollection(RecentPlayTracks, LibrarySortCollection.Tracks);
 			case "recent_add": return SortCollection(RecentAddTracks, LibrarySortCollection.Tracks);
 			case "most_played": return SortCollection(MostPlayedTracks, LibrarySortCollection.Tracks);
+			case "folder_detail": return SortCollection(FolderDetailTracks, LibrarySortCollection.Tracks);
 			default: return false;
 		}
 	}
@@ -8042,6 +8942,7 @@ private async Task LoadArtistsAsync()
 			"recent_add" => "recent_add",
 			"most_played" => "most_played",
 			"folders" => "folders",
+			"folder_detail" => "folder_detail",
 			_ => "songs"
 		};
 	}
@@ -8071,137 +8972,10 @@ private async Task LoadArtistsAsync()
 		LibrarySortCollection collection,
 		string librarySortOrder,
 		bool isDescending)
-	{
-		var list = tracks as IReadOnlyList<MusicTrack> ?? tracks.ToList();
-		if (list.Count < 2) return list;
+		=> LibrarySortHelper.SortItems(tracks, collection, librarySortOrder, isDescending);
 
-		string rawOrder = (librarySortOrder ?? string.Empty).Trim().ToLowerInvariant();
-
-		// The legacy keys carried the direction in the key itself.
-		bool descending = isDescending;
-		if (rawOrder == "title_za") descending = true;
-		else if (rawOrder == "title_az") descending = false;
-
-		// A criterion that does not apply to this kind of card falls back to the
-		// name of the card (artist name / album name / genre name / folder name),
-		// so the order stays meaningful and matches what the card shows.
-		string order = EffectiveSortCriterion(rawOrder, collection);
-		StringComparer textComparer = StringComparer.CurrentCultureIgnoreCase;
-
-		IOrderedEnumerable<MusicTrack> sorted = order switch
-		{
-			"date_added" => collection == LibrarySortCollection.Tracks
-				? list.OrderBy(t => t.DateAdded)
-				: list.OrderBy(t => t.CardNewestDateAdded),
-			"date_modified" => list.OrderBy(t => t.DateModified),
-			// The cards of the artist / album / genre grids are sorted by the
-			// real aggregates of the collection they represent.
-			"duration" => collection == LibrarySortCollection.Tracks
-				? list.OrderBy(t => t.Duration)
-				: list.OrderBy(t => t.CardTotalDuration),
-			"size" => collection == LibrarySortCollection.Tracks
-				? list.OrderBy(t => t.FileSize)
-				: list.OrderBy(t => t.CardTrackCount),
-			"year" => collection == LibrarySortCollection.Tracks
-				? list.OrderBy(t => t.Year)
-				: list.OrderBy(t => t.CardNewestYear),
-			"track_number" => list.OrderBy(t => t.TrackNumber),
-			"artist" => list.OrderBy(t => t.Artist ?? string.Empty, textComparer),
-			"album" => list.OrderBy(t => t.Album ?? string.Empty, textComparer),
-			"folder" => list.OrderBy(t => SafeDirectoryName(t.FilePath), textComparer),
-			"random" => list.OrderBy(_ => Guid.NewGuid()),
-			_ => list.OrderBy(t => SortTextKey(t, collection), textComparer),
-		};
-
-		// Without a tie-breaker the entries that share the same key keep the
-		// order they had before the sort. "Reverse()" therefore changes their
-		// relative order as well, so picking the same option again would produce
-		// a third order instead of going back to the first one. The extra key
-		// makes the order fully determined by the data.
-		IOrderedEnumerable<MusicTrack> ordered = sorted.ThenBy(t => SortTieBreaker(t, collection));
-		IEnumerable<MusicTrack> result = ordered;
-
-		if (descending && order != "random")
-		{
-			result = result.Reverse();
-		}
-
-		// Items without a value for the chosen criterion (no year, no artist,
-		// no album ...) are always moved to the end - otherwise they would sit
-		// at the top of an ascending list and hide the real content.
-		result = MoveUnknownToEnd(result, order, collection);
-
-		return result.ToList();
-	}
-
-	/// <summary>The deterministic key that decides the order between equal entries.</summary>
-	private static string SortTieBreaker(MusicTrack track, LibrarySortCollection collection) =>
-		collection == LibrarySortCollection.Tracks
-			? track.FilePath ?? track.Id.ToString()
-			: SortTextKey(track, collection);
-
-	/// <summary>
-	/// Moves the entries that have no value for the sorted criterion to the end
-	/// of the list, in both directions.
-	/// </summary>
-	private static IEnumerable<MusicTrack> MoveUnknownToEnd(
-		IEnumerable<MusicTrack> sorted,
-		string order,
-		LibrarySortCollection collection)
-	{
-		Func<MusicTrack, bool> isUnknown = order switch
-		{
-			"title" => t => string.IsNullOrWhiteSpace(SortTextKey(t, collection)),
-			"artist" => t => string.IsNullOrWhiteSpace(t.Artist),
-			"album" => t => string.IsNullOrWhiteSpace(t.Album),
-			"folder" => t => string.IsNullOrWhiteSpace(SafeDirectoryName(t.FilePath)),
-			"year" => t => (collection == LibrarySortCollection.Tracks ? t.Year : t.CardNewestYear) == 0,
-			"duration" => t => (collection == LibrarySortCollection.Tracks ? t.Duration : t.CardTotalDuration) == 0,
-			"size" => t => (collection == LibrarySortCollection.Tracks ? t.FileSize : t.CardTrackCount) == 0,
-			"date_added" => t => (collection == LibrarySortCollection.Tracks ? t.DateAdded : t.CardNewestDateAdded) == 0,
-			_ => _ => false,
-		};
-
-		var list = sorted.ToList();
-		if (list.Count == 0) return list;
-
-		return list.Where(t => !isUnknown(t)).Concat(list.Where(isUnknown));
-	}
-
-	/// <summary>
-	/// The criterion that is actually applied to a collection.
-	///
-	/// The cards of the artist / album / genre grids show a name, not a track
-	/// title, so "title" means "the name of the card" there. Criteria that make
-	/// no sense for a card (duration of an artist, size of a genre, ...) fall
-	/// back to that name as well - otherwise the list would jump into a
-	/// meaningless order.
-	/// </summary>
 	internal static string EffectiveSortCriterion(string? criterion, LibrarySortCollection collection)
-	{
-		string order = NormalizeSortCriterion(criterion);
-		bool applicable = SortCriteriaForCollection(collection)
-			.Split('|')
-			.Contains(order, StringComparer.OrdinalIgnoreCase);
-
-		return applicable ? order : "title";
-	}
-
-	/// <summary>The text a card is sorted by - the name that the card shows.</summary>
-	private static string SortTextKey(MusicTrack track, LibrarySortCollection collection) => collection switch
-	{
-		LibrarySortCollection.Artists => track.Artist ?? string.Empty,
-		LibrarySortCollection.Albums => track.Album ?? string.Empty,
-		LibrarySortCollection.Genres => track.Genre ?? string.Empty,
-		_ => track.Title ?? string.Empty,
-	};
-
-	private static string SafeDirectoryName(string? filePath)
-	{
-		if (string.IsNullOrWhiteSpace(filePath)) return string.Empty;
-		try { return Path.GetDirectoryName(filePath) ?? string.Empty; }
-		catch { return string.Empty; }
-	}
+		=> LibrarySortHelper.EffectiveSortCriterion(criterion, collection);
 
 	private static IEnumerable<MusicTrack> Shuffle(IReadOnlyList<MusicTrack> items)
 	{
@@ -8257,47 +9031,8 @@ private async Task LoadArtistsAsync()
 		LogHelper.LogInfo($"SORT scope={scope} key={key} effective={effective} desc={descending} count={items.Count} first=[{first}]");
 	}
 
-	private List<FolderItem> SortFolderItems(List<FolderItem> items)
-	{
-		if (items == null || items.Count < 2) return items ?? new List<FolderItem>();
-
-		// Folders know their name and the aggregates of their content.
-		string order = EffectiveSortCriterion(LibrarySortOrder, LibrarySortCollection.Folders);
-		IOrderedEnumerable<FolderItem> sorted = order switch
-		{
-			"size" => items.OrderBy(f => f.TrackCount),
-			"duration" => items.OrderBy(f => f.TotalDuration),
-			"year" => items.OrderBy(f => f.NewestYear),
-			"date_added" => items.OrderBy(f => f.NewestDateAdded),
-			"random" => items.OrderBy(_ => Guid.NewGuid()),
-			_ => items.OrderBy(f => f.Name, StringComparer.CurrentCultureIgnoreCase),
-		};
-
-		// The deterministic key that decides between equal folders.
-		IOrderedEnumerable<FolderItem> ordered = sorted.ThenBy(f => f.Path);
-		IEnumerable<FolderItem> result = ordered;
-
-		if (IsLibrarySortDescending && order != "random")
-		{
-			result = result.Reverse();
-		}
-
-		// Folders without tracks have no value for the other criteria - keep
-		// them at the end in both directions.
-		if (order is "duration" or "year" or "date_added")
-		{
-			var list = result.ToList();
-			Func<FolderItem, bool> isUnknown = order switch
-			{
-				"duration" => f => f.TotalDuration == 0,
-				"year" => f => f.NewestYear == 0,
-				_ => f => f.NewestDateAdded == 0,
-			};
-			result = list.Where(f => !isUnknown(f)).Concat(list.Where(isUnknown));
-		}
-
-		return result.ToList();
-	}
+	private List<FolderItem> SortFolderItems(List<FolderItem> items) =>
+		LibrarySortHelper.SortFolderItems(items, LibrarySortOrder, IsLibrarySortDescending);
 
 	private void SortFolders()
 	{
@@ -8412,10 +9147,14 @@ private async Task LoadArtistsAsync()
 		ApplyLibrarySortForScope("artists");
 		ApplyLibrarySortForScope("albums");
 		ApplyLibrarySortForScope("genres");
+		_ = LoadFoldersAsync();
 	}
 	private void HideTrack(MusicTrack? track)
 	{
 		if (track == null) return;
+		// Resolve the canonical persisted row by Id so identity is always the
+		// exact clicked track, never a stale/recycled list instance.
+		track = _db.GetTrack(track.Id) ?? track;
 		bool isCurrent = CurrentTrack != null && (CurrentTrack.Id == track.Id || string.Equals(CurrentTrack.FilePath, track.FilePath, StringComparison.OrdinalIgnoreCase));
 		track.IsHidden = true;
 		_db.UpdateTrack(track);
@@ -8429,7 +9168,8 @@ private async Task LoadArtistsAsync()
 		RemoveById(ArtistDetailTracks, track.Id);
 		RemoveById(AlbumDetailTracks, track.Id);
 		RemoveById(GenreDetailTracks, track.Id);
-		RemoveById(FolderDetailTracks, track.Id);
+		bool keepInFolderView = KeepHiddenTracksInFolderView;
+		if (!keepInFolderView) RemoveById(FolderDetailTracks, track.Id);
 		RemoveById(FavoriteTracks, track.Id);
 		RemoveById(RecentAddTracks, track.Id);
 		RemoveById(RecentPlayTracks, track.Id);
@@ -8460,7 +9200,7 @@ private async Task LoadArtistsAsync()
 		try
 		{
 			var qq = _playback.Engine.Queue.ToList();
-			int qi = qq.FindIndex(t => t.Id == track.Id || string.Equals(t.FilePath, track.FilePath, StringComparison.OrdinalIgnoreCase));
+			int qi = qq.FindIndex(t => t.Id == track.Id);
 			if (qi >= 0)
 			{
 				_playback.Engine.RemoveFromQueue(qi);
@@ -8496,6 +9236,10 @@ private async Task LoadArtistsAsync()
 		UpdateHomeCardCounts();
 		ShowHiddenSuccessBar();
 		LoadHiddenTracks();
+		// Show-hidden ON in a Folders detail: refresh in place so the card
+		// immediately renders dimmed (0.45) and non-playable, without a page
+		// rebuild or a manual "Refresh metadata".
+		if (keepInFolderView) ReloadFolderDetailInPlace();
 	}
 	private void UnhideTrack(MusicTrack? track)
 	{
@@ -8503,8 +9247,16 @@ private async Task LoadArtistsAsync()
 		track.IsHidden = false;
 		_db.UpdateTrack(track);
 		LoadHiddenTracks();
+		// Restoring from a Folders view: reload the detail so the row/card
+		// rebinds at full opacity instead of staying dimmed. The All Songs
+		// → Folders drill reloads its drilled folder the same way.
+		if (IsAllSongsFoldersTabActive && _allSongsFolderPath is { Length: > 0 } drilledPath)
+			LoadFolderDetail(drilledPath);
+		else if (string.Equals(CurrentView, "folder_detail", StringComparison.OrdinalIgnoreCase)
+			&& FolderBreadcrumbs.LastOrDefault()?.Path is { Length: > 0 } currentPath)
+			LoadFolderDetail(currentPath);
 		// add back to main library and keep it sorted
-		if (!Tracks.Any(t => t.Id == track.Id) && System.IO.File.Exists(track.FilePath))
+		if (!Tracks.Any(t => t.Id == track.Id))
 		{
 			Tracks.Add(track);
 			SortCollection(Tracks, LibrarySortCollection.Tracks);
@@ -8512,8 +9264,27 @@ private async Task LoadArtistsAsync()
 		RefreshLibraryTabs();
 		UpdateHomeCardCounts();
 		OnPropertyChanged(nameof(HiddenTracks));
-		ShowStatusBar($"Restored '{track.Title}'", 2000);
+		ShowStatusBar("Restored from Hidden Files", 2400);
 	}
+	private void UnhideAllTracks()
+	{
+		var hidden = _db.GetHiddenTracks();
+		if (hidden.Count == 0) return;
+		foreach (var t in hidden)
+		{
+			t.IsHidden = false;
+			_db.UpdateTrack(t);
+			if (!Tracks.Any(x => x.Id == t.Id))
+				Tracks.Add(t);
+		}
+		SortCollection(Tracks, LibrarySortCollection.Tracks);
+		LoadHiddenTracks();
+		RefreshLibraryTabs();
+		UpdateHomeCardCounts();
+		OnPropertyChanged(nameof(HiddenTracks));
+		ShowStatusBar("Restored from Hidden Files", 2400);
+	}
+
 	private void AddHiddenFilesDialog()
 	{
 		var dlg = new Microsoft.Win32.OpenFileDialog
@@ -8524,18 +9295,37 @@ private async Task LoadArtistsAsync()
 		};
 		if (dlg.ShowDialog().GetValueOrDefault())
 		{
+			int hiddenCount = 0;
+			var hiddenIds = new List<int>();
 			foreach (var path in dlg.FileNames)
 			{
-				var t = _db.GetTrackByPath(path);
-				if (t != null && !t.IsHidden)
+				// Canonical hide-by-path: updates the existing row (normalized
+				// path match) instead of ever inserting a duplicate; files
+				// outside the library are ignored without creating a row.
+				if (_db.HideTrackByPath(path))
 				{
-					t.IsHidden = true;
-					_db.UpdateTrack(t);
-					Tracks.Remove(t);
+					var t = _db.GetTrackByPath(path);
+					if (t != null) hiddenIds.Add(t.Id);
+					hiddenCount++;
 				}
 			}
-			LoadHiddenTracks();
-			ShowStatusBar($"{dlg.FileNames.Length} file(s) hidden", 2000);
+			if (hiddenCount > 0)
+			{
+				// Remove by Id (the dialog resolves fresh DB instances, so
+				// reference-based removal would leave stale rows visible).
+				foreach (var col in new[] { Tracks, FavoriteTracks, RecentAddTracks, RecentPlayTracks, MostPlayedTracks, SearchResults })
+				{
+					foreach (int id in hiddenIds)
+					{
+						var item = col.FirstOrDefault(x => x.Id == id);
+						if (item != null) col.Remove(item);
+					}
+				}
+				RefreshLibraryTabs();
+				UpdateHomeCardCounts();
+				LoadHiddenTracks();
+				ShowHiddenSuccessBar();
+			}
 		}
 	}
 	private void OpenScanSettings()
@@ -8700,7 +9490,26 @@ private async Task LoadArtistsAsync()
 			ShowFullPlayer = false;
 		}
 		PlaylistSelectList.ReplaceAll(Playlists);
+		if (AddToPlaylistRequested != null)
+		{
+			AddToPlaylistViaOverlay = true;
+			AddToPlaylistRequested();
+			return;
+		}
 		Navigate("playlist_select");
+	}
+
+	private void CompleteAddToPlaylist()
+	{
+		if (AddToPlaylistViaOverlay)
+		{
+			AddToPlaylistViaOverlay = false;
+			AddToPlaylistCompleted?.Invoke();
+		}
+		else
+		{
+			GoBack();
+		}
 	}
 	private void SelectPlaylistForAdd(PlaylistViewModel? p)
 	{
@@ -8708,27 +9517,38 @@ private async Task LoadArtistsAsync()
 
 		if (PendingTracksToAdd != null && PendingTracksToAdd.Count > 0)
 		{
-			int count = _db.GetPlaylistTracks(p.Id).Count;
+			var existing = _db.GetPlaylistTracks(p.Id);
+			var existingIds = new HashSet<int>(existing.Select(t => t.Id));
+			int count = existing.Count;
+			int added = 0;
 			foreach (var track in PendingTracksToAdd)
 			{
+				if (!existingIds.Add(track.Id)) continue;
 				_db.AddTrackToPlaylist(p.Id, track.Id, count++);
+				added++;
 			}
-			int added = PendingTracksToAdd.Count;
 			LoadPlaylists();
-			ShowStatusBar($"Added {added} tracks to '{p.Name}'");
+			ShowStatusBar(added > 0 ? $"Added {added} tracks to '{p.Name}'" : $"'{p.Name}' already contains those tracks");
 			PendingTracksToAdd = null;
-			GoBack();
+			CompleteAddToPlaylist();
 		}
 		else
 		{
 			var track = BottomSheetTrack ?? CurrentTrack;
 			if (track != null)
 			{
-				int count = _db.GetPlaylistTracks(p.Id).Count;
-				_db.AddTrackToPlaylist(p.Id, track.Id, count);
-				LoadPlaylists();
-				ShowStatusBar($"Added '{track.Title}' to '{p.Name}'");
-				GoBack();
+				var existing = _db.GetPlaylistTracks(p.Id);
+				if (existing.Any(t => t.Id == track.Id))
+				{
+					ShowStatusBar($"'{track.Title}' is already in '{p.Name}'");
+				}
+				else
+				{
+					_db.AddTrackToPlaylist(p.Id, track.Id, existing.Count);
+					LoadPlaylists();
+					ShowStatusBar($"Added '{track.Title}' to '{p.Name}'");
+				}
+				CompleteAddToPlaylist();
 			}
 		}
 	}
@@ -8744,7 +9564,16 @@ private async Task LoadArtistsAsync()
 	{
 		if (item.vm != null && !string.IsNullOrWhiteSpace(item.newName))
 		{
-			item.vm.Name = item.newName.Trim();
+			string normalizedName = item.newName.Trim();
+			if (_db.GetAllPlaylists().Any(playlist =>
+				playlist.Id != item.vm.Id &&
+				string.Equals(playlist.Name.Trim(), normalizedName, StringComparison.OrdinalIgnoreCase)))
+			{
+				ShowStatusBar("Playlist name already exists");
+				return;
+			}
+
+			item.vm.Name = normalizedName;
 			item.vm.Model.DateModified = DateTime.Now.ToBinary();
 			_db.UpdatePlaylist(item.vm.Model);
 			LoadPlaylists();
@@ -8860,72 +9689,6 @@ private async Task LoadArtistsAsync()
 	{
 		Navigate("audio_editor");
 	}
-	private void OpenLrcBrowser()
-	{
-		long generation = Interlocked.Increment(ref _lyricsBrowserGeneration);
-		string configuredFolders = _settings.ScanFolders;
-		string fallbackFolder = Environment.GetFolderPath(Environment.SpecialFolder.MyMusic);
-		TryCancel(_lyricsBrowserCts);
-		var browserCts = new CancellationTokenSource();
-		_lyricsBrowserCts = browserCts;
-		bool started = StartTrackedBackgroundTask("LyricsBrowserSearch", async lifetimeToken =>
-		{
-			using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-				browserCts.Token,
-				lifetimeToken);
-			CancellationToken cancellationToken = linked.Token;
-			try
-			{
-				var groups = await _lyricsFiles.FindFilesByFolderAsync(
-					configuredFolders,
-					fallbackFolder,
-					cancellationToken).ConfigureAwait(false);
-				cancellationToken.ThrowIfCancellationRequested();
-				await DispatchAsync(() =>
-				{
-					if (cancellationToken.IsCancellationRequested ||
-						generation != Interlocked.Read(ref _lyricsBrowserGeneration))
-					{
-						return;
-					}
-
-					_lrcFolderData.Clear();
-					_lrcAllFiles.Clear();
-					var folders = new List<string> { "ALL" };
-					foreach ((string folder, string[] files) in groups)
-					{
-						_lrcFolderData.Add((folder, files));
-						folders.Add(folder);
-						_lrcAllFiles.AddRange(files);
-					}
-					LrcFolderNames.ReplaceAll(folders);
-					SelectedLrcFolder = "ALL";
-					LrcLocalFiles.ReplaceAll(_lrcAllFiles);
-					Navigate("lrc_browser");
-				}).ConfigureAwait(false);
-			}
-			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-			{
-			}
-			catch (Exception ex)
-			{
-				_logger.LogError(ex, "Unable to search local lyrics files");
-			}
-			finally
-			{
-				if (ReferenceEquals(_lyricsBrowserCts, browserCts))
-				{
-					_lyricsBrowserCts = null;
-				}
-				browserCts.Dispose();
-			}
-		});
-		if (!started)
-		{
-			_lyricsBrowserCts = null;
-			browserCts.Dispose();
-		}
-	}
 	private void OpenLrcEdit()
 	{
 		LrcEditShowValidation = false;
@@ -8936,6 +9699,7 @@ private async Task LoadArtistsAsync()
 			return;
 		}
 		_lrcEditPath = Path.ChangeExtension(CurrentTrack.FilePath, ".lrc");
+		OnPropertyChanged("LrcEditPath");
 		try
 		{
 			(string text, bool created) = _lyricsFiles.OpenForEditing(_lrcEditPath);
@@ -8956,7 +9720,8 @@ private async Task LoadArtistsAsync()
 			_lrcEditAutoCreated = false;
 			ShowStatusBar("Unable to open lyrics file", 3000);
 		}
-		Navigate("lrc_editor");
+		// Stay on the current route (FullPlayer stays open behind the modal).
+		ShowLrcEditOverlay = true;
 	}
 	private void SaveLrcEdit()
 	{
@@ -8986,7 +9751,8 @@ private async Task LoadArtistsAsync()
 			return;
 		}
 		LoadLyrics(CurrentTrack);
-		GoBackCommand.Execute(null);
+		ShowLrcEditOverlay = false;
+		CleanupLrcEditIfEmpty();
 	}
 
 	internal void CleanupLrcEditIfEmpty()
@@ -9041,6 +9807,7 @@ private async Task LoadArtistsAsync()
 		}
 		if (result < 1) result = 1;
 		if (result > 999) result = 999;
+		if (_sleepTimerEndTime is not null && SleepTimerSelectedMinutes == result) return;
 		StartSleepTimer(result);
 	}
 	private void StartSleepTimer(int minutes)
@@ -9055,11 +9822,15 @@ private async Task LoadArtistsAsync()
 		SleepTimerSelectedMinutes = minutes;
 		OnPropertyChanged(nameof(IsManualSleepTimerActive));
 		OnPropertyChanged(nameof(SleepTimerPresetMinutes));
+		_sleepTimerWaitingForTrackEnd = false;
 		_sleepTimerEndTime = DateTime.Now.AddMinutes(minutes);
 		StartSleepTimerTicker();
 		_ = RunSleepTimerAsync(minutes, token);
-		SleepTimerStatus = $"Sleep timer: {minutes:00}:00 remaining";
-		ShowStatusBar($"Sleep timer set for {minutes} min", 2500);
+		SleepTimerRemainingText = FormatSleepTimerRemaining(TimeSpan.FromMinutes(minutes));
+		SleepTimerStatus = string.Empty;
+		// No transient "Sleep timer set for X min" toast: the pinned live
+		// countdown pill is itself the confirmation and updates in place.
+		// Transient toasts are reserved for cancel/finish (see below).
 	}
 	private async Task RunSleepTimerAsync(int minutes, CancellationToken token)
 	{
@@ -9087,8 +9858,11 @@ private async Task LoadArtistsAsync()
 		try { cts?.Dispose(); } catch (ObjectDisposedException) { }
 		_sleepTimerTicker?.Stop();
 		_sleepTimerEndTime = null;
+		_sleepTimerWaitingForTrackEnd = false;
+		try { _playback.Engine.SuppressNextAutoAdvance = false; } catch { }
 		_isManualSleepTimer = false;
 		SleepTimerSelectedMinutes = 0;
+		SleepTimerRemainingText = string.Empty;
 		SleepTimerStatus = string.Empty;
 		OnPropertyChanged(nameof(IsManualSleepTimerActive));
 		OnPropertyChanged(nameof(SleepTimerPresetMinutes));
@@ -9109,33 +9883,47 @@ private async Task LoadArtistsAsync()
 			var rem = _sleepTimerEndTime.Value - DateTime.Now;
 			if (rem <= TimeSpan.Zero)
 			{
-				SleepTimerStatus = "Finishing…";
+				SleepTimerRemainingText = string.Empty;
+				SleepTimerStatus = _sleepTimerWaitingForTrackEnd
+					? "Waiting for current track to finish..."
+					: "Finishing…";
 				return;
 			}
-			int totalM = (int)rem.TotalMinutes;
-			int sec = rem.Seconds;
-			SleepTimerStatus = $"Sleep timer: {totalM:D2}:{sec:D2} remaining";
+			SleepTimerRemainingText = FormatSleepTimerRemaining(rem);
+			// Normal countdown lives only in SleepTimerRemainingText (toast);
+			// SleepTimerStatus is reserved for transient states (waiting/finished).
 		};
 		_sleepTimerTicker.Start();
 	}
 	private async Task HandleSleepTimerElapsedAsync(CancellationToken token)
 	{
 		if (token.IsCancellationRequested) return;
-		// If "Play to the end regardless of timer" is on and a track is playing, wait for it to finish
+
+		bool exitOnEnd = string.Equals(SleepTimerAfterAction, "Exit", StringComparison.OrdinalIgnoreCase);
+
 		if (SleepTimerPlayToEnd && _playback.Engine.IsPlaying)
 		{
+			// Play-to-end while playing: wait for the current track to finish
+			// naturally. SuppressNextAutoAdvance makes the engine pause at
+			// track end instead of advancing; poll until playback stops.
+			_sleepTimerWaitingForTrackEnd = true;
+			try { _playback.Engine.SuppressNextAutoAdvance = true; } catch { }
+			Dispatch(() => SleepTimerStatus = "Waiting for current track to finish...");
 			try
 			{
-				var rem = _playback.Engine.Duration - _playback.Engine.Position;
-				if (rem > TimeSpan.Zero && rem.TotalMinutes < 120)
-				{
-					await Task.Delay(rem, token);
-				}
+				while (!token.IsCancellationRequested && _sleepTimerWaitingForTrackEnd && _playback.Engine.IsPlaying)
+					await Task.Delay(250, token);
 			}
 			catch (OperationCanceledException) { return; }
-			catch { }
+			_sleepTimerWaitingForTrackEnd = false;
+			try { _playback.Engine.SuppressNextAutoAdvance = false; } catch { }
 		}
+		// Nothing playing / already paused: fall through immediately — never
+		// hang waiting for a track end that cannot happen.
+
 		if (token.IsCancellationRequested) return;
+
+		bool alreadyPaused = !_playback.Engine.IsPlaying;
 		Dispatch(() =>
 		{
 			try { _playback.Engine.Pause(); } catch { }
@@ -9143,14 +9931,28 @@ private async Task LoadArtistsAsync()
 			_sleepTimerEndTime = null;
 			_isManualSleepTimer = false;
 			SleepTimerSelectedMinutes = 0;
-			SleepTimerStatus = "Sleep timer finished";
+			SleepTimerRemainingText = string.Empty;
+			try { App.AllowSleep(); } catch { }
+			if (exitOnEnd)
+			{
+				SleepTimerStatus = "Sleep timer finished — exiting";
+				ShowStatusBar("Sleep timer finished — exiting", 2000);
+			}
+			else if (alreadyPaused)
+			{
+				SleepTimerStatus = "Sleep timer ended — playback is already paused";
+				ShowStatusBar("Sleep timer ended — playback is already paused", 3000);
+			}
+			else
+			{
+				SleepTimerStatus = "Sleep timer finished";
+				ShowStatusBar("Sleep timer finished", 2000);
+			}
 			OnPropertyChanged(nameof(IsManualSleepTimerActive));
 			OnPropertyChanged(nameof(SleepTimerPresetMinutes));
-			try { App.AllowSleep(); } catch { }
-			// After the sleep timer end -> Exit Player (as shown in phone screenshot)
-			ShowStatusBar("Sleep timer finished — exiting", 2000);
 		});
 
+		if (!exitOnEnd) return;
 		try
 		{
 			await Task.Delay(900, token);
@@ -9165,18 +9967,6 @@ private async Task LoadArtistsAsync()
 		{
 			try { System.Windows.Application.Current.Shutdown(); } catch { }
 		});
-	}
-	private void OpenTrackBottomSheet(MusicTrack? track)
-	{
-		if (track != null)
-		{
-			BottomSheetTrack = track;
-			ShowTrackBottomSheet = true;
-		}
-	}
-	private void CloseTrackBottomSheet()
-	{
-		ShowTrackBottomSheet = false;
 	}
 	private void OpenTrackInfo(MusicTrack? track)
 	{
@@ -9193,22 +9983,15 @@ private async Task LoadArtistsAsync()
 	}
 	private void ToggleSortMenu()
 	{
-		ShowOverflowMenu = false;
 		ShowSortMenu = !ShowSortMenu;
 	}
 
 	/// <summary>Opens the sort panel from the overflow menu (the two menus never stack).</summary>
 	private void OpenSortMenu()
 	{
-		ShowOverflowMenu = false;
 		ShowSortMenu = true;
 	}
 
-	private void ToggleOverflowMenu()
-	{
-		ShowOverflowMenu = !ShowOverflowMenu;
-		ShowSortMenu = false;
-	}
 	/// <summary>
 	/// Picks a sort criterion, or reverses the current one when the active
 	/// criterion is picked again - the usual behaviour of a sortable list.
@@ -9239,7 +10022,6 @@ private async Task LoadArtistsAsync()
 		BumpLibrarySortVersion();
 		ApplyLibrarySort();
 		ShowSortMenu = false;
-		ShowOverflowMenu = false;
 	}
 
 	private void SetLibrarySortDescending(bool descending)
@@ -9286,36 +10068,12 @@ private async Task LoadArtistsAsync()
 	/// "date added", where the newest entry first is what people expect.
 	/// </summary>
 	internal static bool DefaultSortDirection(string? criterion) =>
-		string.Equals(NormalizeSortCriterion(criterion), "date_added", StringComparison.Ordinal);
+		LibrarySortHelper.DefaultSortDirection(criterion);
 
-	/// <summary>
-	/// Maps the legacy sort keys ("title_az", "title_za") and the old A-Z/Z-A
-	/// labels onto the criterion model.
-	/// </summary>
-	internal static string NormalizeSortCriterion(string? criterion)
-	{
-		string value = (criterion ?? string.Empty).Trim().ToLowerInvariant();
-		return value switch
-		{
-			"title_az" or "title_za" or "a-z" or "z-a" or "title" => "title",
-			"artist" => "artist",
-			"album" => "album",
-			"year" => "year",
-			"duration" => "duration",
-			"size" => "size",
-			"date_added" => "date_added",
-			"date_modified" => "date_modified",
-			"folder" => "folder",
-			"track_number" => "track_number",
-			"random" => "random",
-			// Anything unknown (including an empty setting) means "title", so the
-			// menu always shows a check mark on the active criterion.
-			_ => "title",
-		};
-	}
+	internal static string NormalizeSortCriterion(string? criterion) =>
+		LibrarySortHelper.NormalizeSortCriterion(criterion);
 	private async Task RefreshMetadataAsync()
 	{
-		ShowOverflowMenu = false;
 		if (_scanner.IsScanning)
 		{
 			ShowStatusBar("Scan already in progress...", 2000);
@@ -9326,16 +10084,39 @@ private async Task LoadArtistsAsync()
 
 		try
 		{
-			var (added, updated, removed) = await _scanner.RefreshAndSyncLibraryAsync();
 			InvalidateManagedTracksSnapshot();
+			List<MusicTrack> tracksBeforeRefresh = await GetManagedTracksSnapshotAsync();
+			Dictionary<int, HashSet<int>> playlistTrackMembership = await Task.Run(SnapshotPlaylistTrackMembership);
+			var (added, updated, removed) = await _scanner.RefreshAndSyncLibraryAsync(forceMetadataRefresh: true);
+			InvalidateManagedTracksSnapshot();
+			List<MusicTrack> activeTracks = await GetManagedTracksSnapshotAsync();
+			HashSet<string> activePaths = BuildActiveTrackPathSet(activeTracks);
+			HashSet<int> activeTrackIds = activeTracks.Select(track => track.Id).ToHashSet();
+			HashSet<int> removedTrackIds = FindRemovedTrackIds(tracksBeforeRefresh, activePaths, activeTrackIds);
 
+			bool playlistCleanupFailed = false;
+			try
+			{
+				await Task.Run(() => PurgePlaylistTrackReferences(removedTrackIds, playlistTrackMembership));
+			}
+			catch (Exception exception)
+			{
+				playlistCleanupFailed = true;
+				_logger.LogError(exception, "Failed to purge stale tracks from playlists after metadata refresh");
+			}
+
+			await DispatchAsync(() => PurgeInactiveTrackReferences(activePaths, removedTrackIds));
 			await DispatchAsync(delegate
 			{
 				LoadLibraryFull();
 				UpdateHomeCardCounts();
 			});
 
-			if (added > 0 && removed > 0)
+			if (playlistCleanupFailed)
+			{
+				ShowStatusBar("Metadata refreshed, but some playlist entries could not be cleaned", 5000);
+			}
+			else if (added > 0 && removed > 0)
 			{
 				ShowStatusBar($"Metadata refreshed: {added} new added, {removed} removed", 3500);
 			}
@@ -9373,6 +10154,7 @@ private async Task LoadArtistsAsync()
 		{
 			_db.ToggleFavorite(musicTrack.Id);
 			musicTrack.IsFavorite = !musicTrack.IsFavorite;
+			ShowStatusBar(musicTrack.IsFavorite ? "Added to Favorites" : "Removed from Favorites", 2400);
 			if (CurrentTrack != null && CurrentTrack.Id == musicTrack.Id)
 			{
 				CurrentTrack.IsFavorite = musicTrack.IsFavorite;
@@ -9394,7 +10176,6 @@ private async Task LoadArtistsAsync()
 			RefreshQueue();
 			SaveQueueState();
 			UpdateQueueSummary();
-			ShowTrackBottomSheet = false;
 			ShowStatusBar($"Next up: {musicTrack.Title}", 2500);
 		}
 	}
@@ -9407,7 +10188,6 @@ private async Task LoadArtistsAsync()
 			RefreshQueue();
 			SaveQueueState();
 			UpdateQueueSummary();
-			ShowTrackBottomSheet = false;
 			ShowStatusBar($"Added to queue: {musicTrack.Title}", 2500);
 		}
 	}
@@ -9418,7 +10198,6 @@ private async Task LoadArtistsAsync()
 		{
 			return;
 		}
-		ShowTrackBottomSheet = false;
 		MessageBox.Show("Ringtone: " + musicTrack.Title + " (Windows: opening file in Explorer)", "Ringtone", MessageBoxButton.OK, MessageBoxImage.Asterisk);
 		try
 		{
@@ -9433,7 +10212,6 @@ private async Task LoadArtistsAsync()
 		MusicTrack musicTrack = track ?? BottomSheetTrack;
 		if (musicTrack != null)
 		{
-			ShowTrackBottomSheet = false;
 			EditingTrack = musicTrack;
 			OpenAudioEditor();
 		}
@@ -9445,7 +10223,6 @@ private async Task LoadArtistsAsync()
 		{
 			return;
 		}
-		ShowTrackBottomSheet = false;
 		try
 		{
 			Process.Start("explorer.exe", "/select, \"" + musicTrack.FilePath + "\"");
@@ -9459,7 +10236,6 @@ private async Task LoadArtistsAsync()
 		MusicTrack musicTrack = track ?? BottomSheetTrack;
 		if (musicTrack != null)
 		{
-			ShowTrackBottomSheet = false;
 			if (MessageBox.Show("Delete '" + musicTrack.Title + "' from library?", "Confirm", MessageBoxButton.YesNo, MessageBoxImage.Exclamation) == MessageBoxResult.Yes)
 			{
 				_db.DeleteTrack(musicTrack.Id);
@@ -9570,6 +10346,15 @@ private async Task LoadArtistsAsync()
 			lock (_themeApplyTcsLock)
 			{
 				if (_themeApplyTcs != null) return;
+			}
+
+			// Selection guard: saving an unchanged theme exits the editor
+			// without re-applying or firing a duplicate toast.
+			if (string.IsNullOrEmpty(ThemeEditWallpaperPath)
+				&& ThemeEditBlur == _wallpaperBlur && ThemeEditAlpha == _wallpaperAlpha)
+			{
+				ExitThemeEditorToTheme();
+				return;
 			}
 
 			try { _previewCts?.Cancel(); } catch { }
@@ -9698,7 +10483,6 @@ private async Task LoadArtistsAsync()
 			_viewHistory.Push(temp[i]);
 		}
 		CurrentView = "theme";
-		IsDrawerOpen = false;
 		ShowSettings = false;
 		LoadWallpapers();
 		OnPropertyChanged("CanNavigateBack");
@@ -10092,8 +10876,13 @@ private async Task LoadArtistsAsync()
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
 	private void OnCurrentViewChanged(string? oldView, string value)
 	{
-		Interlocked.Increment(ref _lyricsBrowserGeneration);
-		TryCancel(_lyricsBrowserCts);
+		if (string.Equals(value, "folders", StringComparison.OrdinalIgnoreCase))
+		{
+			// Back at the root: drop the deep trail synchronously so it can
+			// never flash when a folder is re-entered.
+			FolderBreadcrumbs.Clear();
+			FolderDetailUnifiedRows.ReplaceAll(new List<object>());
+		}
 		if (!string.Equals(value, "theme", StringComparison.OrdinalIgnoreCase))
 		{
 			CancelWallpaperPreload();
@@ -10169,7 +10958,7 @@ private async Task LoadArtistsAsync()
 				else
 				{
 					string q = value2.Trim();
-					results = source.Where((MusicTrack t) => (!string.IsNullOrEmpty(t.Title) && t.Title.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Artist) && t.Artist.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Album) && t.Album.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
+					results = source.Where((MusicTrack t) => (!string.IsNullOrEmpty(t.Title) && t.Title.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Artist) && t.Artist.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Album) && t.Album.Contains(q, StringComparison.OrdinalIgnoreCase)) || (!string.IsNullOrEmpty(t.Genre) && t.Genre.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
 				}
 				string qTrim = value2?.Trim() ?? "";
 				bool flag = !string.IsNullOrWhiteSpace(qTrim);
@@ -10350,6 +11139,9 @@ private async Task LoadArtistsAsync()
 		_isSyncingSpeedText = true;
 		OnPropertyChanged("SpeedText");
 		_isSyncingSpeedText = false;
+		OnPropertyChanged("SpeedButtonLabel");
+		OnPropertyChanged("IsSpeedPitchModified");
+		if (_linkSpeedPitch) ApplyLinkFromSpeed();
 	}
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
@@ -10363,6 +11155,9 @@ private async Task LoadArtistsAsync()
 		_isSyncingPitchText = true;
 		OnPropertyChanged("PitchText");
 		_isSyncingPitchText = false;
+		OnPropertyChanged("SpeedButtonLabel");
+		OnPropertyChanged("IsSpeedPitchModified");
+		if (_linkSpeedPitch) ApplyLinkFromPitch();
 	}
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
@@ -10374,6 +11169,7 @@ private async Task LoadArtistsAsync()
 	}
 
 	private bool _isApplyingEqPreset;
+	private string? _lastAppliedEqPresetName;
 	private readonly object _eqSaveLock = new();
 	private readonly float[] _pendingBandSaves = new float[10];
 	private readonly bool[] _bandSavePending = new bool[10];
@@ -10383,6 +11179,8 @@ private async Task LoadArtistsAsync()
 	private void OnCurrentEqPresetChanged(EqPreset value)
 	{
 		if (value == null || _isApplyingEqPreset) return;
+		if (string.Equals(value.Name, _lastAppliedEqPresetName, StringComparison.Ordinal)) return;
+		_lastAppliedEqPresetName = value.Name;
 
 		_isApplyingEqPreset = true;
 		try
@@ -10403,6 +11201,7 @@ private async Task LoadArtistsAsync()
 				ApplyBandsInternal(value.BandGains);
 			}
 			_db.SetSetting("pref_eq_preset", value.Name);
+			ShowStatusBar("Preset applied", 2400);
 		}
 		finally
 		{
@@ -10560,6 +11359,13 @@ private async Task LoadArtistsAsync()
 	}
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
+	private void OnPreampDbChanged(float value)
+	{
+		_playback.Engine.PreampDb = value;
+		_db.SetSetting("pref_eq_preamp", value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+	}
+
+	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
 	private void OnCurrentSoundEffectChanged(int value)
 	{
 		_playback.Engine.ActiveSoundEffect = (SoundEffectType)value;
@@ -10623,16 +11429,4 @@ private async Task LoadArtistsAsync()
 		}
 	}
 
-	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]
-	private void OnSelectedLrcFolderChanged(string value)
-	{
-		string value2 = value;
-		if (value2 == "ALL")
-		{
-			LrcLocalFiles.ReplaceAll(_lrcAllFiles);
-			return;
-		}
-		(string, string[]) tuple = _lrcFolderData.FirstOrDefault<(string, string[])>(((string folder, string[] files) f) => f.folder == value2);
-		LrcLocalFiles.ReplaceAll(tuple.Item2);
-	}
 }

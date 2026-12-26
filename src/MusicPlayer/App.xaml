@@ -6,10 +6,55 @@
         <ResourceDictionary Source="Themes/APKTheme.xaml" />
         <ResourceDictionary Source="Themes/ThemesResources.xaml" />
       </ResourceDictionary.MergedDictionaries>
+      <Style x:Key="TrackContextMenuStyle" TargetType="ContextMenu">
+        <Setter Property="HasDropShadow" Value="True" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ContextMenu">
+              <Border Background="#FF1E222B" BorderBrush="#26FFFFFF" BorderThickness="1" CornerRadius="8" Padding="4" MinWidth="200" SnapsToDevicePixels="True">
+                <Border.Effect>
+                  <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.45" Color="#FF000000" />
+                </Border.Effect>
+                <StackPanel IsItemsHost="True" />
+              </Border>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+      <Style x:Key="TrackContextMenuItemStyle" TargetType="MenuItem">
+        <Setter Property="Height" Value="34" />
+        <Setter Property="Padding" Value="10,0" />
+        <Setter Property="Foreground" Value="#FFFFFFFF" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="MenuItem">
+              <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                <ContentPresenter Content="{TemplateBinding Header}" VerticalAlignment="Center" />
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsHighlighted" Value="True">
+                  <Setter TargetName="Bd" Property="Background" Value="#1AFFFFFF" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                  <Setter TargetName="Bd" Property="Opacity" Value="0.55" />
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+      <Style x:Key="TrackContextMenuSeparatorStyle" TargetType="Separator">
+        <Setter Property="Height" Value="1" />
+        <Setter Property="Background" Value="#18FFFFFF" />
+        <Setter Property="Margin" Value="8,4" />
+      </Style>
       <conv:DurationConverter x:Key="DurationConverter" />
+      <conv:EqPositiveScaleConverter x:Key="EqPositiveScaleConverter" />
+      <conv:EqNegativeScaleConverter x:Key="EqNegativeScaleConverter" />
       <conv:BoolToVisibilityConverter x:Key="BoolToVisibilityConverter" />
       <conv:ProgressToScaleConverter x:Key="ProgressToScaleConverter" />
       <conv:AlbumArtConverter x:Key="AlbumArtConverter" />
+      <conv:ReverseConcealOpacityConverter x:Key="ReverseConcealOpacityConverter" />
       <conv:AlbumCoverArtConverter x:Key="AlbumCoverArtConverter" />
       <conv:StringNullOrEmptyToVisibilityConverter x:Key="StringNullOrEmptyToVisibilityConverter" />
       <conv:EqualityToVisibilityConverter x:Key="EqualityToVisibilityConverter" />
@@ -28,14 +73,16 @@
       <conv:WidthToItemSizeConverter x:Key="WidthToItemSizeConverter" />
       <conv:HalfPointConverter x:Key="HalfPointConverter" />
       <conv:HalfConverter x:Key="HalfConverter" />
+      <conv:CircleIconRatioConverter x:Key="CircleIconRatioConverter" />
       <conv:CircleClipConverter x:Key="CircleClipConverter" />
+      <conv:DiameterToCornerRadiusConverter x:Key="DiameterToCornerRadiusConverter" />
       <conv:WidthToColumnsConverter x:Key="WidthToColumnsConverter" />
       <conv:RoundedClipConverter x:Key="RoundedClipConverter" />
-      <conv:VolumeToGeometryConverter x:Key="VolumeToGeometryConverter" />
       <conv:WallpaperThumbnailConverter x:Key="WallpaperThumbnailConverter" />
       <conv:ThemeCardWidthConverter x:Key="ThemeCardWidthConverter" />
       <conv:ThemeCardHeightConverter x:Key="ThemeCardHeightConverter" />
       <conv:ThemeColumnsConverter x:Key="ThemeColumnsConverter" />
+      <conv:CompactCardWidthConverter x:Key="CompactCardWidthConverter" />
       <conv:FallbackIfEmptyConverter x:Key="FallbackIfEmptyConverter" />
       <conv:YearToTextConverter x:Key="YearToTextConverter" />
       <conv:InverseBoolToVisibilityConverter x:Key="InverseBoolToVisibilityConverter" />
@@ -49,6 +96,18 @@
     <conv:ColumnHandleVisibilityConverter x:Key="ColumnHandleVisibilityConverter" />
       <conv:SettingsSectionMatchConverter x:Key="SettingsSectionMatchConverter" />
       <conv:SettingsCardVisibilityConverter x:Key="SettingsCardVisibilityConverter" />
+
+      <!-- Adaptive table surface defaults (k = 0 = native look). Updated at
+           runtime by Views/Controls/AdaptiveTableSurface.Update; consumed
+           with DynamicResource so one update resyncs every table. -->
+      <SolidColorBrush x:Key="AdaptiveTable.HeaderScrimBrush" Color="#00000000" />
+      <SolidColorBrush x:Key="AdaptiveTable.HeaderBottomRuleBrush" Color="#0DFFFFFF" />
+      <SolidColorBrush x:Key="AdaptiveTable.HeaderColumnRuleBrush" Color="#18FFFFFF" />
+      <SolidColorBrush x:Key="AdaptiveTable.HeaderArtworkMarkBrush" Color="#60FFFFFF" />
+      <SolidColorBrush x:Key="AdaptiveTable.HeaderCellHoverBrush" Color="#0FFFFFFF" />
+      <SolidColorBrush x:Key="AdaptiveTable.RowDividerBrush" Color="#0DFFFFFF" />
+      <SolidColorBrush x:Key="AdaptiveTable.RowColumnDividerBrush" Color="#18FFFFFF" />
+      <SolidColorBrush x:Key="AdaptiveTable.OuterBorderBrush" Color="#00000000" />
 
       <RectangleGeometry x:Key="RoundedClip4" Rect="0,0,42,42" RadiusX="4" RadiusY="4" />
       <Style x:Key="RoundedImage4" TargetType="Image">

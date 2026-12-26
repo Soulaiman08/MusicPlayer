@@ -98,4 +98,9 @@ desktop.ini
 /docs/*.md
 fixtures/
 src/MusicPlayer.Core
-src/MusicPlayer.WinUI.Prototype
+src/MusicPlayer.WinUI
+src/MusicPlayer/artifacts
+src/MusicPlayer.WinUI/artifacts
+tests/MusicPlayer.Tests
+tools/WinUiD3D11Lab
+/artifacts

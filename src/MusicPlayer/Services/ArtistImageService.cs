@@ -168,7 +168,7 @@ public sealed class ArtistImageService : IDisposable
         data = await FaceCropHelper.ProcessArtistImageAsync(data).ConfigureAwait(false);
         if (data.Length < 100) return null;
 
-        await File.WriteAllBytesAsync(path, data, cancellationToken).ConfigureAwait(false);
+        await MusicPlayer.Utilities.AtomicFile.AtomicWriteAllBytesAsync(path, data, cancellationToken).ConfigureAwait(false);
         _memoryCache[key] = path;
         _logger.LogInformation("Cached artist image: {Artist} -> {Path}", artist, path);
         return path;
@@ -220,7 +220,7 @@ public sealed class ArtistImageService : IDisposable
                     var processed = await FaceCropHelper.ProcessArtistImageAsync(original, ct: ct);
                     if (processed.Length > 1000)
                     {
-                        await File.WriteAllBytesAsync(file, processed, ct);
+                        await MusicPlayer.Utilities.AtomicFile.AtomicWriteAllBytesAsync(file, processed, ct);
 
                         // Clear memory cache so the next read picks up the new file
                         var key = Path.GetFileNameWithoutExtension(file);
