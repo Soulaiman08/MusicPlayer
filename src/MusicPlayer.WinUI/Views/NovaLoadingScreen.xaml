@@ -1,0 +1,141 @@
+<!-- NOVA loading screen - Separated 3-layer logo intro + Hero-Morph flight + Ring Draw-In + Lottie 3D orbit.
+     260x260 LogoRoot:
+       - Canvas.ZIndex="0"  BackOrbitPlayer: BaseRing Lottie drawn in right-to-left over 0.55s.
+       - Canvas.ZIndex="5"  NovaBehindFadeBrush radial ellipse melting BaseRing behind the logo.
+       - Canvas.ZIndex="10" LogoAssemblyGrid (210x210): PartEqImage + PartNoteImage + PartPlayImage.
+       - Canvas.ZIndex="20" FrontOrbitPlayer: Living Acoustic Wave Object Lottie.
+     Pure GPU Composition + AnimatedVisualPlayer - ZERO XAML Storyboard. -->
+<UserControl Background="{x:Null}"
+             Loaded="OnLoaded"
+             Unloaded="OnUnloaded"
+             x:Class="MusicPlayer.WinUI.Views.NovaLoadingScreen"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:lottie="using:CommunityToolkit.WinUI.Lottie">
+
+    <UserControl.Resources>
+        <RadialGradientBrush x:Key="NovaBehindFadeBrush">
+            <GradientStop Color="#FF0B0812" Offset="0.0"/>
+            <GradientStop Color="#FF0B0812" Offset="0.68"/>
+            <GradientStop Color="#000B0812" Offset="1.0"/>
+        </RadialGradientBrush>
+    </UserControl.Resources>
+
+    <Grid>
+        <StackPanel HorizontalAlignment="Center"
+                    Spacing="16"
+                    VerticalAlignment="Center">
+            <Grid Height="260"
+                  Width="260"
+                  x:Name="LogoRoot">
+
+                <!-- 1. Back Lottie orbit layer (ZIndex 1: BaseRing only, revealed by 0.55s draw-in) -->
+                <AnimatedVisualPlayer x:Name="BackOrbitPlayer"
+                                      Canvas.ZIndex="1"
+                                      Width="260"
+                                      Height="260"
+                                      Opacity="1"
+                                      AutoPlay="True"
+                                      Stretch="Uniform"
+                                      IsHitTestVisible="False">
+                    <lottie:LottieVisualSource x:Name="BackLottieSource"/>
+                </AnimatedVisualPlayer>
+
+                <!-- 2. Soft stationary behind-logo fade (ZIndex 5) -->
+                <Ellipse x:Name="BehindLogoFadeEllipse"
+                         Canvas.ZIndex="5"
+                         Fill="{StaticResource NovaBehindFadeBrush}"
+                         Height="110"
+                         HorizontalAlignment="Left"
+                         IsHitTestVisible="False"
+                         Margin="26,68,0,0"
+                         Opacity="1"
+                         VerticalAlignment="Top"
+                         Width="190"/>
+
+                <!-- 3. Assembled 3-layer NOVA logo centerpiece (ZIndex 10, 210x210) -->
+                <Grid x:Name="LogoAssemblyGrid"
+                      Canvas.ZIndex="10"
+                      Width="210"
+                      Height="210"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      IsHitTestVisible="False">
+                    <!-- Luminous purple radial glow backdrop -->
+                    <Ellipse x:Name="LogoGlowBackdrop"
+                             Width="220"
+                             Height="220"
+                             Margin="-5,-5,0,0"
+                             HorizontalAlignment="Left"
+                             VerticalAlignment="Top"
+                             IsHitTestVisible="False">
+                        <Ellipse.Fill>
+                            <RadialGradientBrush>
+                                <GradientStop Color="#66A855FF" Offset="0.0"/>
+                                <GradientStop Color="#2A6D28D9" Offset="0.52"/>
+                                <GradientStop Color="#000B0812" Offset="1.0"/>
+                            </RadialGradientBrush>
+                        </Ellipse.Fill>
+                    </Ellipse>
+
+                    <!-- Equalizer columns + soft glow/shadow -->
+                    <Grid x:Name="PartEqContainer" Width="210" Height="210">
+                        <Canvas x:Name="EqShadowHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                        <Image x:Name="PartEqReferenceImage"
+                               Source="ms-appx:///Assets/nova_part_eq.png"
+                               Width="210"
+                               Height="210"
+                               Opacity="0.005"
+                               Stretch="Uniform"
+                               IsHitTestVisible="False"/>
+                        <Grid x:Name="PartEqHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <!-- Play Triangle (tucked behind Note initially, emerges cleanly with droplet bounce) -->
+                    <Grid x:Name="PartPlayContainer" Width="210" Height="210">
+                        <Canvas x:Name="PlayShadowHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                        <Image x:Name="PartPlayImage"
+                               Source="ms-appx:///Assets/nova_part_play.png"
+                               Width="210"
+                               Height="210"
+                               Stretch="Uniform"
+                               IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <!-- Music Note + magenta-violet ambient glow -->
+                    <Grid x:Name="PartNoteContainer" Width="210" Height="210">
+                        <Canvas x:Name="NoteShadowHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                        <Image x:Name="PartNoteImage"
+                               Source="ms-appx:///Assets/nova_part_note.png"
+                               Width="210"
+                               Height="210"
+                               Stretch="Uniform"
+                               IsHitTestVisible="False"/>
+                    </Grid>
+                </Grid>
+
+                <!-- 4. Front Lottie orbit layer (ZIndex 20: starts right as ring draw-in completes) -->
+                <AnimatedVisualPlayer x:Name="FrontOrbitPlayer"
+                                      Canvas.ZIndex="20"
+                                      Width="260"
+                                      Height="260"
+                                      Opacity="0"
+                                      AutoPlay="False"
+                                      Stretch="Uniform"
+                                      IsHitTestVisible="False">
+                    <lottie:LottieVisualSource x:Name="FrontLottieSource"/>
+                </AnimatedVisualPlayer>
+            </Grid>
+
+            <TextBlock FontSize="12"
+                       Foreground="#BBA8CE"
+                       HorizontalAlignment="Center"
+                       MaxWidth="280"
+                       Opacity="1"
+                       Text="Preparing your music..."
+                       TextAlignment="Center"
+                       TextTrimming="CharacterEllipsis"
+                       x:Name="StatusText"/>
+        </StackPanel>
+    </Grid>
+</UserControl>

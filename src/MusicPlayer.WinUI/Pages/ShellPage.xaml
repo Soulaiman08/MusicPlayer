@@ -1,0 +1,10 @@
+<Page x:Class="MusicPlayer.WinUI.Pages.ShellPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:pages="using:MusicPlayer.WinUI.Pages">
+  <Grid Padding="0">
+    <pages:HomePage x:Name="HomeSurface" Visibility="Visible"/>
+    <ContentControl x:Name="RouteContentHost" Visibility="Collapsed" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+    <pages:AppearancePage x:Name="AppearanceSurface" Visibility="Collapsed"/>
+  </Grid>
+</Page>

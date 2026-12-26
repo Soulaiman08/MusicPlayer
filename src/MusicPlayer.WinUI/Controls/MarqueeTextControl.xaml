@@ -1,0 +1,14 @@
+<UserControl
+    x:Class="MusicPlayer.WinUI.Controls.MarqueeTextControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Loaded="Control_Loaded"
+    Unloaded="Control_Unloaded"
+    SizeChanged="Control_SizeChanged">
+  <Grid x:Name="Viewport" VerticalAlignment="Center">
+    <Canvas x:Name="MarqueeCanvas" HorizontalAlignment="Left" VerticalAlignment="Center">
+      <TextBlock x:Name="PrimaryText" TextWrapping="NoWrap" TextTrimming="None" />
+      <TextBlock x:Name="TrailingText" Canvas.Top="0" TextWrapping="NoWrap" TextTrimming="None" Visibility="Collapsed" />
+    </Canvas>
+  </Grid>
+</UserControl>

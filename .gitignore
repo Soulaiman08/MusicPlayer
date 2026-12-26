@@ -96,10 +96,10 @@ desktop.ini
 # Session-generated markdown + local fixture launcher (keep locally, never commit)
 /LaunchFixtureNoArt.bat
 /docs/*.md
-fixtures/
-src/MusicPlayer.WinUI
+fixtures
 src/MusicPlayer/artifacts
 src/MusicPlayer.WinUI/artifacts
 tests/MusicPlayer.Tests
 tools/WinUiD3D11Lab
 /artifacts
+src/MusicPlayer.WinUI/bin

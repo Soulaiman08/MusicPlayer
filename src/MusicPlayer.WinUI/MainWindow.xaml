@@ -1,0 +1,617 @@
+<Window x:Class="MusicPlayer.WinUI.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:MusicPlayer.WinUI.Controls"
+    xmlns:pages="using:MusicPlayer.WinUI.Pages"
+    xmlns:navigation="using:MusicPlayer.WinUI.Navigation"
+    xmlns:views="using:MusicPlayer.WinUI.Views"
+    Title="NOVA">
+  <Grid x:Name="RootGrid" Background="Transparent" UseLayoutRounding="True">
+    <Grid.Resources>
+      <DataTemplate x:Key="ArtistCollectionTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Grid x:Name="ArtistCardRoot" HorizontalAlignment="Stretch" Margin="6,6,6,0">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+          <!-- XAML-native scaling: the Viewbox fits the fixed 148x148 design to the
+               live cell width, so the circle scales with the grid in real time -
+               no C# Width/Height/CornerRadius mutation per frame. -->
+          <Viewbox Grid.Row="0" HorizontalAlignment="Stretch" VerticalAlignment="Top" Stretch="Uniform" Margin="2,0,2,0">
+            <Border x:Name="CardArtworkHost" Width="148" Height="148" CornerRadius="74" HorizontalAlignment="Center" Background="Transparent">
+              <Grid>
+                <Border Background="#28FFFFFF" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+                <Image Source="{x:Bind Artwork, Mode=OneWay}" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                <Viewbox x:Name="CardPlaceholderIconHost" Width="36" Height="36" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}">
+                  <FontIcon FontSize="62" Foreground="#AAFFFFFF" Glyph="&#xE77B;" />
+                </Viewbox>
+              </Grid>
+            </Border>
+          </Viewbox>
+          <StackPanel Grid.Row="1" Margin="0,4,0,10">
+            <TextBlock x:Name="ArtistTitle" Text="{x:Bind Title}" Foreground="#FFFFFFFF" FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" HorizontalAlignment="Stretch" TextAlignment="Center" MaxLines="1" />
+          </StackPanel>
+        </Grid>
+      </DataTemplate>
+      <DataTemplate x:Key="CollectionArtworkTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Grid x:Name="CollectionCardRoot" HorizontalAlignment="Stretch" Margin="6,6,6,0">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+          <!-- Viewbox scales the fixed design with the cell: XAML-native, no C# mutations. -->
+          <Viewbox Grid.Row="0" HorizontalAlignment="Stretch" VerticalAlignment="Top" Stretch="Uniform" Margin="2,0,2,0">
+            <Border x:Name="CardArtworkHost" Width="148" Height="148" CornerRadius="12" HorizontalAlignment="Center">
+              <Grid>
+                <Image Source="{x:Bind Artwork, Mode=OneWay}" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                <Border Background="#28FFFFFF" CornerRadius="12" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+                <TextBlock Text="♫" FontSize="25" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+              </Grid>
+            </Border>
+          </Viewbox>
+          <StackPanel Grid.Row="1" Margin="0,4,0,10">
+            <TextBlock x:Name="CollectionTitle" Text="{x:Bind Title}" Foreground="#B8FFFFFF" FontSize="13" TextTrimming="CharacterEllipsis" HorizontalAlignment="Stretch" MaxLines="1" />
+            <TextBlock x:Name="CollectionSubtitle" Text="{x:Bind Subtitle}" Foreground="#80FFFFFF" FontSize="11" TextTrimming="CharacterEllipsis" HorizontalAlignment="Stretch" MaxLines="1" />
+          </StackPanel>
+        </Grid>
+      </DataTemplate>
+      <DataTemplate x:Key="ArtistAlbumTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Border Margin="4,4">
+          <StackPanel>
+            <Viewbox HorizontalAlignment="Stretch" VerticalAlignment="Top" Stretch="Uniform">
+              <Border x:Name="CardArtworkHost" Width="148" Height="148" CornerRadius="12" HorizontalAlignment="Center">
+                <Grid>
+                  <Image Source="{x:Bind Artwork, Mode=OneWay}" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                  <Border Background="#26FFFFFF" CornerRadius="12" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+                  <TextBlock Text="♫" FontSize="25" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+                </Grid>
+              </Border>
+            </Viewbox>
+            <TextBlock Text="{x:Bind Title}" FontSize="12.5" FontWeight="SemiBold" Foreground="#FFFFFFFF" TextTrimming="CharacterEllipsis" Margin="2,8,2,0" MaxLines="1" />
+            <TextBlock Text="{x:Bind Subtitle}" FontSize="11" Foreground="#80FFFFFF" TextTrimming="CharacterEllipsis" Margin="2,2,2,0" MaxLines="1" />
+          </StackPanel>
+        </Border>
+      </DataTemplate>
+      <DataTemplate x:Key="GenreGridTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Grid x:Name="GenreCardRoot" HorizontalAlignment="Stretch" Margin="6,6,6,0">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+          <Viewbox Grid.Row="0" HorizontalAlignment="Stretch" VerticalAlignment="Top" Stretch="Uniform" Margin="2,0,2,0">
+            <Grid x:Name="GenreArtwork" Width="148" Height="148" CornerRadius="12" Background="#331D6B33">
+              <Path Data="M3,11 C3.55,11 4,11.45 4,12 L4,13 C4,13.55 3.55,14 3,14 C2.45,14 2,13.55 2,13 L2,12 C2,11.45 2.45,11 3,11 Z M7,7 C7.55,7 8,7.45 8,8 L8,16 C8,16.55 7.55,17 7,17 C6.45,17 6,16.55 6,16 L6,8 C6,7.45 6.45,7 7,7 Z M11,4 C11.55,4 12,4.45 12,5 L12,19 C12,19.55 11.55,20 11,20 C10.45,20 10,19.55 10,19 L10,5 C10,4.45 10.45,4 11,4 Z M15,8 C15.55,8 16,8.45 16,9 L16,16 C16,16.55 15.55,17 15,17 C14.45,17 14,16.55 14,16 L14,9 C14,8.45 14.45,8 15,8 Z M19,6 C19.55,6 20,6.45 20,7 L20,18 C20,18.55 19.55,19 19,19 C18.45,19 18,18.55 18,18 L18,7 C18,6.45 18.45,6 19,6 Z M23,10 C23.55,10 24,10.45 24,11 L24,14 C24,14.55 23.55,15 23,15 C22.45,15 22,14.55 22,14 L22,11 C22,10.45 22.45,10 23,10 Z" Fill="{ThemeResource AccentBrush}" Stretch="Uniform" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Grid>
+          </Viewbox>
+          <StackPanel Grid.Row="1" Margin="0,4,0,10">
+            <TextBlock x:Name="GenreTitle" Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" FontSize="13" Foreground="#B8FFFFFF" HorizontalAlignment="Stretch" TextAlignment="Center" MaxLines="1" />
+            <TextBlock x:Name="GenreSubtitle" Text="{x:Bind Subtitle}" TextTrimming="CharacterEllipsis" FontSize="11" Foreground="#80FFFFFF" HorizontalAlignment="Stretch" TextAlignment="Center" MaxLines="1" />
+          </StackPanel>
+        </Grid>
+      </DataTemplate>
+      <DataTemplate x:Key="FolderGridTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <!-- Horizontal glass folder card, same height/radius as track cards. -->
+        <Border x:Name="TrackCard" Height="90" Margin="6" CornerRadius="8" HorizontalAlignment="Stretch"
+                Background="{ThemeResource LibraryCardGlassBrush}" BorderBrush="{ThemeResource LibraryCardGlassBorderBrush}" BorderThickness="1"
+                PointerEntered="LibraryGlassCard_PointerEntered" PointerExited="LibraryGlassCard_PointerExited">
+          <Grid ColumnSpacing="14">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Path Data="{x:Bind IconData}" Fill="#99FFFFFF" Stretch="Uniform" Width="26" Height="26" VerticalAlignment="Center" Margin="18,0,0,0" />
+            <TextBlock Grid.Column="1" Text="{x:Bind Title}" FontSize="14" FontWeight="Bold" Foreground="{ThemeResource PrimaryTextBrush}" VerticalAlignment="Center" Margin="14,0,16,0" TextTrimming="CharacterEllipsis" MaxLines="1" />
+          </Grid>
+        </Border>
+      </DataTemplate>
+      <DataTemplate x:Key="TrackCardTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Border x:Name="TrackCard" HorizontalAlignment="Stretch" Height="90" Margin="6" Padding="0" CornerRadius="8" Opacity="{x:Bind CardOpacity, Mode=OneWay}"
+                Background="{StaticResource LibraryCardGlassBrush}" BorderBrush="{StaticResource LibraryCardGlassBorderBrush}" BorderThickness="1"
+                PointerEntered="LibraryGlassCard_PointerEntered" PointerExited="LibraryGlassCard_PointerExited">
+          <Grid x:Name="TrackCardContent" ColumnSpacing="0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="90" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Grid x:Name="TrackArtwork" Width="90" Height="90" CornerRadius="8,0,0,8" Background="{ThemeResource AccentBrush}" VerticalAlignment="Center">
+              <TextBlock Text="♫" FontSize="25" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+              <Image Source="{x:Bind Artwork, Mode=OneWay}" Width="90" Height="90" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+            </Grid>
+            <Grid Grid.Column="1" Margin="14,0,14,0" VerticalAlignment="Center" RowSpacing="2">
+              <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+              <TextBlock Grid.Row="0" Text="{x:Bind Title}" Foreground="{ThemeResource PrimaryTextBrush}" FontWeight="SemiBold" FontSize="14" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+              <TextBlock Grid.Row="1" Text="{x:Bind Artist}" Foreground="#B3FFFFFF" FontSize="12" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+              <TextBlock Grid.Row="2" Text="{x:Bind Album}" Foreground="#99FFFFFF" FontSize="11" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+            </Grid>
+          </Grid>
+        </Border>
+      </DataTemplate>
+      <!-- Unified explorer card: folder panel or track panel by visibility,
+           so folder items can never fall back to the track artwork look. -->
+      <DataTemplate x:Key="FolderExplorerCardTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Border x:Name="TrackCard" HorizontalAlignment="Stretch" Height="90" Margin="6" Padding="0" CornerRadius="8" Opacity="{x:Bind CardOpacity, Mode=OneWay}"
+                Background="{ThemeResource LibraryCardGlassBrush}" BorderBrush="{ThemeResource LibraryCardGlassBorderBrush}" BorderThickness="1"
+                PointerEntered="LibraryGlassCard_PointerEntered" PointerExited="LibraryGlassCard_PointerExited">
+          <Grid>
+            <Grid Visibility="{x:Bind FolderVisibility}">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <Path Data="{x:Bind IconData}" Fill="#99FFFFFF" Stretch="Uniform" Width="26" Height="26" VerticalAlignment="Center" Margin="18,0,0,0" />
+              <TextBlock Grid.Column="1" Text="{x:Bind Title}" FontSize="14" FontWeight="Bold" Foreground="{ThemeResource PrimaryTextBrush}" VerticalAlignment="Center" Margin="14,0,16,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+            </Grid>
+            <Grid Visibility="{x:Bind TrackVisibility}" ColumnSpacing="0">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="90" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <Grid x:Name="TrackArtwork" Width="90" Height="90" CornerRadius="8,0,0,8" Background="{ThemeResource AccentBrush}" VerticalAlignment="Center">
+                <TextBlock Text="♫" FontSize="25" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+                <Image Source="{x:Bind Artwork, Mode=OneWay}" Width="90" Height="90" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+              </Grid>
+              <Grid Grid.Column="1" Margin="14,0,14,0" VerticalAlignment="Center" RowSpacing="2">
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="{x:Bind Title}" Foreground="{ThemeResource PrimaryTextBrush}" FontWeight="SemiBold" FontSize="14" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                <TextBlock Grid.Row="1" Text="{x:Bind Artist}" Foreground="#B3FFFFFF" FontSize="12" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                <TextBlock Grid.Row="2" Text="{x:Bind Album}" Foreground="#99FFFFFF" FontSize="11" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxLines="1" />
+              </Grid>
+            </Grid>
+          </Grid>
+        </Border>
+      </DataTemplate>
+      <DataTemplate x:Key="LibraryCardTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Border Height="80" MinWidth="240" Margin="4,4,8,4" Padding="12" CornerRadius="12" Background="{ThemeResource CardBackgroundBrush}" BorderBrush="{ThemeResource CardBorderBrush}" BorderThickness="1">
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="48" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Border x:Name="CardArtworkHost" Width="42" Height="42" CornerRadius="10" Background="{ThemeResource Home.IconPlaylist}" VerticalAlignment="Center">
+              <Path Data="{x:Bind IconData}" Stretch="Uniform" Width="18" Height="18" Fill="#FFFFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+              <TextBlock Text="{x:Bind Title}" Foreground="{ThemeResource PrimaryTextBrush}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxLines="1" />
+              <TextBlock Text="{x:Bind Subtitle}" Foreground="{ThemeResource SecondaryTextBrush}" FontSize="12" TextTrimming="CharacterEllipsis" MaxLines="1" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </DataTemplate>
+      <DataTemplate x:Key="PlaylistRowTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Border Height="64" CornerRadius="8" Background="#14223244" Margin="0,3" Padding="8,4">
+          <Grid ColumnSpacing="0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="48" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Border Width="44" Height="44" CornerRadius="8" Background="#334995F3" VerticalAlignment="Center">
+              <Grid>
+                <Path Data="M3,4 C3,3.45 3.45,3 4,3 L15,3 C15.55,3 16,3.45 16,4 C16,4.55 15.55,5 15,5 L4,5 C3.45,5 3,4.55 3,4 Z M3,9 C3,8.45 3.45,8 4,8 L13,8 C13.55,8 14,8.45 14,9 C14,9.55 13.55,10 13,10 L4,10 C3.45,10 3,9.55 3,9 Z M3,14 C3,13.45 3.45,13 4,13 L11,13 C11.55,13 12,13.45 12,14 C12,14.55 11.55,15 11,15 L4,15 C3.45,15 3,14.55 3,14 Z M16,11.5 C15.45,11.15 14.75,11.55 14.75,12.2 L14.75,19.8 C14.75,20.45 15.45,20.85 16,20.5 L21.8,16.7 C22.3,16.35 22.3,15.65 21.8,15.3 Z" Stretch="Uniform" Width="20" Height="20" Fill="{ThemeResource AccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0,0,0" Spacing="2">
+              <TextBlock Text="{x:Bind Title}" Foreground="{ThemeResource PrimaryTextBrush}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxLines="1" />
+              <TextBlock Text="{x:Bind Subtitle}" Foreground="{ThemeResource SecondaryTextBrush}" FontSize="11" TextTrimming="CharacterEllipsis" MaxLines="1" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </DataTemplate>
+      <DataTemplate x:Key="CompactRowTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Grid Padding="8,5" ColumnSpacing="12">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="44" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+          <Grid Grid.Column="0" Width="40" Height="40" CornerRadius="10" Background="{ThemeResource AccentBrush}">
+            <TextBlock Text="♫" FontSize="25" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White" Visibility="{x:Bind FallbackVisibility, Mode=OneWay}" />
+            <Image Source="{x:Bind Artwork, Mode=OneWay}" Stretch="Fill" />
+          </Grid>
+          <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+            <TextBlock Text="{x:Bind Title}" Foreground="{ThemeResource PrimaryTextBrush}" FontSize="14" TextTrimming="CharacterEllipsis" MaxLines="1" />
+            <TextBlock Text="{x:Bind Subtitle}" Foreground="{ThemeResource SecondaryTextBrush}" FontSize="11" TextTrimming="CharacterEllipsis" MaxLines="1" />
+          </StackPanel>
+        </Grid>
+      </DataTemplate>
+      <SolidColorBrush x:Key="ShellToolbarButtonForeground" Color="#F2FFFFFF" />
+      <ControlTemplate x:Key="TrackHeaderButtonTemplate" TargetType="Button">
+        <Grid Background="{TemplateBinding Background}">
+          <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" Padding="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" />
+        </Grid>
+      </ControlTemplate>
+      <DataTemplate x:Key="TrackTableItemTemplate"><controls:TrackTableRow /></DataTemplate>
+      <!-- Track tables implement their own explicitly restored entrance; WinUI container transitions stay empty. -->
+      <ItemsPanelTemplate x:Key="VirtualizedTrackItemsPanel"><ItemsStackPanel CacheLength="1.0" /></ItemsPanelTemplate>
+      <ItemsPanelTemplate x:Key="VirtualizedCardWrapPanel">
+        <ItemsWrapGrid Orientation="Horizontal" HorizontalAlignment="Stretch" ItemWidth="176" CacheLength="2.0" />
+      </ItemsPanelTemplate>
+      <ItemsPanelTemplate x:Key="VirtualizedWideCardWrapPanel">
+        <ItemsWrapGrid Orientation="Horizontal" HorizontalAlignment="Stretch" ItemWidth="300" ItemHeight="102" CacheLength="1.0" />
+      </ItemsPanelTemplate>
+      <ItemsPanelTemplate x:Key="VirtualizedWideRowWrapPanel"><ItemsWrapGrid Orientation="Horizontal" ItemWidth="300" ItemHeight="92" CacheLength="4.0" /></ItemsPanelTemplate>
+      <ItemsPanelTemplate x:Key="PlaylistPopupItemsPanel"><ItemsWrapGrid Orientation="Horizontal" ItemWidth="223" ItemHeight="82" CacheLength="1.0" /></ItemsPanelTemplate>
+      <DataTemplate x:Key="PlaylistPopupCardTemplate" x:DataType="navigation:ArtworkNavigationItem">
+        <Border Height="74" Padding="12" CornerRadius="16" Background="{ThemeResource Home.GlassCardBackground}" BorderBrush="{ThemeResource Home.GlassCardBorder}" BorderThickness="1">
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="46" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Border x:Name="CardArtworkHost" Width="42" Height="42" CornerRadius="10" Background="{ThemeResource Home.IconPlaylist}" VerticalAlignment="Center">
+              <Path Data="M3,4 C3,3.45 3.45,3 4,3 L15,3 C15.55,3 16,3.45 16,4 C16,4.55 15.55,5 15,5 L4,5 C3.45,5 3,4.55 3,4 Z M3,9 C3,8.45 3.45,8 4,8 L13,8 C13.55,8 14,8.45 14,9 C14,9.55 13.55,10 13,10 L4,10 C3.45,10 3,9.55 3,9 Z M3,14 C3,13.45 3.45,13 4,13 L11,13 C11.55,13 12,13.45 12,14 C12,14.55 11.55,15 11,15 L4,15 C3.45,15 3,14.55 3,14 Z M16,11.5 C15.45,11.15 14.75,11.55 14.75,12.2 L14.75,19.8 C14.75,20.45 15.45,20.85 16,20.5 L21.8,16.7 C22.3,16.35 22.3,15.65 21.8,15.3 Z" Stretch="Uniform" Width="18" Height="18" Fill="#FFFFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3" Margin="10,0,0,0">
+              <TextBlock Text="{x:Bind Title}" Foreground="{ThemeResource PrimaryTextBrush}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxLines="1" />
+              <TextBlock Text="{x:Bind Subtitle}" Foreground="#FFB0BCD0" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxLines="1" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </DataTemplate>
+      <!-- Compact folder grid: cards keep a fixed width and wrap side-by-side. -->
+      <ItemsPanelTemplate x:Key="VirtualizedFolderItemsPanel"><ItemsWrapGrid Orientation="Horizontal" HorizontalAlignment="Stretch" ItemWidth="300" ItemHeight="102" CacheLength="2.0" /></ItemsPanelTemplate>
+      <ItemsPanelTemplate x:Key="VirtualizedFolderListPanel"><ItemsStackPanel CacheLength="2.0" /></ItemsPanelTemplate>
+      <Style x:Key="MinimalCardContainerStyle" TargetType="ListViewItem">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ListViewItem">
+              <Grid Background="Transparent">
+                <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" Padding="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+              </Grid>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+      <Style x:Key="ResponsiveGridCardContainerStyle" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+        <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ListViewItem">
+              <ContentPresenter Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                ContentTransitions="{TemplateBinding ContentTransitions}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                Margin="{TemplateBinding Padding}"
+                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+      <Style x:Key="TrackTableRowContainerStyle" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="MinHeight" Value="48" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ListViewItem">
+              <Grid Background="{TemplateBinding Background}">
+                <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" Padding="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+              </Grid>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+    </Grid.Resources>
+    <controls:WallpaperBackdrop x:Name="WallpaperLayer" Visibility="Visible" Opacity="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+    <Border x:Name="SidebarFrostedBackdropLayer" HorizontalAlignment="Left" VerticalAlignment="Stretch" Margin="10,60,0,8" Width="216" IsHitTestVisible="False"/>
+    <Grid x:Name="ShellGrid" Background="Transparent">
+      <Grid.RowDefinitions><RowDefinition x:Name="ShellHeaderRowDefinition" Height="Auto" MinHeight="52"/><RowDefinition Height="*"/><RowDefinition Height="108"/></Grid.RowDefinitions>
+      <!-- Auto column tracks ShellRailSpacer (68 collapsed / 232 expanded = 6 DIPs past sidebar) so TitleBarGrid
+           (including TRACKS/ARTISTS/ALBUMS tabs) and RightContentGrid shrink cleanly together. -->
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Border x:Name="ShellRailSpacer" Grid.Column="0" Width="68" IsHitTestVisible="False"/>
+      <!-- Glass fades into the content from 6 DIPs past the sidebar edge; the title-bar controls and sidebar render above it. -->
+      <Border x:Name="TopBarGlass" Grid.Row="0" Grid.Column="1" Margin="0" Canvas.ZIndex="0" Visibility="Collapsed" IsHitTestVisible="False">
+        <Grid>
+          <Grid Margin="130,0,0,0" IsHitTestVisible="False">
+            <Border Background="{StaticResource DS.TopBarGlassTint}"/>
+            <Border Background="{StaticResource DS.IdentityGlassTint}"/>
+            <Border Background="{StaticResource DS.IdentityTopSheen}"/>
+            <Border Height="1" VerticalAlignment="Bottom" Background="{StaticResource DS.IdentityHeaderEdge}"/>
+          </Grid>
+          <Grid x:Name="TopBarGlassLeftFadeHost" Width="130" HorizontalAlignment="Left" ColumnSpacing="0" IsHitTestVisible="False"/>
+        </Grid>
+      </Border>
+      <!-- Home hides the contextual TopBarHost, so it needs its own native caption
+           measurement surface. The logo slot and native caption buttons stay outside it. -->
+      <Grid x:Name="HomeCaptionDragRegion" Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2" Height="48" Margin="62,0,138,0" VerticalAlignment="Top" Background="Transparent" IsHitTestVisible="False" Visibility="Visible" Canvas.ZIndex="1"/>
+      <!-- Fixed 62-DIP brand slot overlays the shell columns so page-header sizing and sidebar animation cannot move the logo. -->
+      <Grid Grid.Column="0" Grid.ColumnSpan="2" Grid.Row="0" VerticalAlignment="Top" Canvas.ZIndex="20">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="62"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Canvas Grid.Column="0" Width="52" Height="52" Margin="10,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Top">
+          <Grid x:Name="SidebarBrandGrid" Canvas.Top="8" Width="52" Height="44" HorizontalAlignment="Left" VerticalAlignment="Center">
+            <Button x:Name="SidebarToggleButton" Width="52" Height="44" Padding="0" Background="Transparent" BorderBrush="Transparent" BorderThickness="0" UseSystemFocusVisuals="False" VerticalAlignment="Center" Click="SidebarToggle_Click" ToolTipService.ToolTip="Toggle navigation" AutomationProperties.Name="Toggle navigation sidebar">
+              <Button.Template>
+                <ControlTemplate TargetType="Button">
+                  <Grid Background="Transparent">
+                    <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  </Grid>
+                </ControlTemplate>
+              </Button.Template>
+              <Path Data="M18.85,2.00 L9.54,3.74 L8.76,4.34 L8.64,17.20 L7.44,16.83 L6.35,16.83 L5.39,17.08 L4.13,17.98 L3.65,18.94 L3.65,19.84 L4.13,20.86 L4.91,21.52 L6.41,22.00 L7.32,22.00 L8.64,21.64 L9.72,20.74 L10.08,19.96 L10.14,9.09 L10.62,8.43 L18.07,6.80 L18.79,7.05 L18.85,15.03 L17.83,14.67 L16.38,14.67 L15.00,15.21 L14.04,16.29 L13.86,17.62 L14.16,18.40 L14.82,19.12 L16.38,19.78 L17.29,19.84 L18.67,19.54 L19.33,19.18 L20.05,18.40 L20.35,17.62 L20.35,2.96 L19.93,2.24 L19.45,2.00 L18.91,2.00 Z" Fill="White" Stretch="Uniform" Width="44" Height="44"/>
+            </Button>
+          </Grid>
+          <Grid Canvas.Left="60" Canvas.Top="8" Height="44" HorizontalAlignment="Left">
+            <TextBlock x:Name="AppBrandName" Text="NOVA" FontSize="20" FontWeight="Bold" Foreground="#FFFFFFFF" Opacity="0" Visibility="Collapsed" TextTrimming="CharacterEllipsis" IsHitTestVisible="False" VerticalAlignment="Center" Margin="0,6,0,0"><TextBlock.Clip><RectangleGeometry Rect="0,-10,0,80"/></TextBlock.Clip><TextBlock.RenderTransform><TranslateTransform X="-12"/></TextBlock.RenderTransform></TextBlock>
+          </Grid>
+        </Canvas>
+      </Grid>
+      <controls:NavigationSidebar x:Name="NavigationSidebar" Grid.Column="0" Grid.ColumnSpan="2" Grid.Row="0" Grid.RowSpan="2" Margin="10,60,0,8" HorizontalAlignment="Left" VerticalAlignment="Stretch" Canvas.ZIndex="20"/>
+      <Grid x:Name="TitleBarGrid" Grid.Column="1" Grid.Row="0" Background="Transparent" Canvas.ZIndex="15">
+        <Grid x:Name="TopBarHost" Visibility="Collapsed" Background="Transparent" Margin="0" Padding="0" MinHeight="52" Canvas.ZIndex="5">
+          <Grid.RowDefinitions><RowDefinition Height="52"/><RowDefinition Height="60"/></Grid.RowDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <Grid x:Name="TitleHeaderGrid" Grid.Row="0" Grid.Column="0" Margin="24,0,12,0" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Button x:Name="GoBackButton" Width="36" Height="36" FontSize="18" CornerRadius="18" Padding="0" Margin="0,0,14,0" Background="Transparent" BorderThickness="0" Click="GoBack_Click" IsEnabled="False" ToolTipService.ToolTip="Back"><Path Data="M15.7,4.3 C16.3,4.9 16.3,5.8 15.7,6.4 L10.1,12 L15.7,17.6 C16.3,18.2 16.3,19.1 15.7,19.7 C15.1,20.3 14.2,20.3 13.6,19.7 L6.9,13 C6.3,12.4 6.3,11.6 6.9,11 L13.6,4.3 C14.2,3.7 15.1,3.7 15.7,4.3 Z" Stretch="Uniform" Width="16" Height="16" Fill="#F2FFFFFF"/></Button>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><TextBlock x:Name="WindowTitleTitle" Text="NOVA" FontSize="13" FontWeight="SemiBold" Foreground="#F2FFFFFF"/><TextBlock x:Name="WindowTitleSubtitle" Text="" Margin="14,2,0,0" FontSize="13.5" Foreground="#99FFFFFF" VerticalAlignment="Center"/></StackPanel>
+          </Grid>
+          <Grid x:Name="MainShellCaptionDragRegion" Grid.Row="0" Grid.Column="1" Background="Transparent" Padding="0"/>
+          <Grid x:Name="TopBarContextGrid" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" ColumnSpacing="8" Margin="24,0,0,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <controls:AnimatedTabStrip x:Name="LibraryTabStrip" VerticalAlignment="Center" Margin="0,4,0,10"/>
+            <StackPanel x:Name="TopBarActionsHost" Grid.Column="2" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,24,14"/>
+          </Grid>
+        </Grid>
+      </Grid>
+      <Grid x:Name="RightContentGrid" Grid.Column="1" Grid.Row="1" Margin="0" Background="Transparent">
+        <Frame x:Name="ContentFrame" IsNavigationStackEnabled="False" Background="Transparent"/>
+      </Grid>
+      <controls:BottomPlayerBar x:Name="BottomPlayerSurface" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2"/>
+      <!-- Unified toast stack (bottom-right, above the player bar): every
+           toast — transients and the live Sleep Timer countdown alike — is
+           a ToastItem in the VM's collection, inserted at index 0 (newest
+           on top, oldest calm at the bottom). Each pill is a custom Fluent 2
+           Border+Grid (MinHeight 44, Padding 14,0) with every child
+           vertically centered. No ChildrenTransitions: repositioning is
+           handled solely by the smooth height-collapse exit (no bounce). -->
+      <StackPanel x:Name="ToastHost" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,16" Spacing="8" Canvas.ZIndex="90" />
+      <controls:FullScreenNowPlaying x:Name="NowPlayingSurface" Grid.Row="0" Grid.RowSpan="3" Grid.Column="0" Grid.ColumnSpan="2" Canvas.ZIndex="100" Visibility="Collapsed"/>
+    </Grid>
+    <controls:DspOverlayHost x:Name="ModalOverlayHost" Width="{Binding ActualWidth, ElementName=RootGrid}" Height="{Binding ActualHeight, ElementName=RootGrid}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+    <Grid x:Name="TabPrewarmHost" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Opacity="0" IsHitTestVisible="False" Canvas.ZIndex="900"/>
+    <Grid x:Name="StartupSplashOverlay" Background="#FF0B0812" Opacity="1" Canvas.ZIndex="1000">
+      <views:NovaLoadingScreen x:Name="NovaSplash" />
+    </Grid>
+    <!-- First-run 3-step onboarding overlay (Language -> Theme -> Music Folder).
+         Background is transparent so StartupSplashOverlay (#FF0B0812) stays behind
+         while NovaSplash's assembled logo hero-morphs smoothly into FirstRunLogoPlaceholder. -->
+    <Grid x:Name="FirstRunOverlay" Background="{x:Null}" Opacity="1" Canvas.ZIndex="1050" Visibility="Collapsed">
+      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Width="420" Spacing="16">
+
+        <!-- Empty 96x96 target slot for the Hero-Morph flying logo -->
+        <Border x:Name="FirstRunLogoPlaceholder" Width="96" Height="96" Margin="0,0,0,16" HorizontalAlignment="Center" IsHitTestVisible="False"/>
+
+        <!-- Subtle pill progress indicator -->
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8" Margin="0,4,0,0">
+          <Border x:Name="FirstRunDot0" Width="22" Height="5" CornerRadius="2.5" Background="#FFA87CFF"/>
+          <Border x:Name="FirstRunDot1" Width="8" Height="5" CornerRadius="2.5" Background="#33FFFFFF"/>
+          <Border x:Name="FirstRunDot2" Width="8" Height="5" CornerRadius="2.5" Background="#33FFFFFF"/>
+        </StackPanel>
+
+        <!-- Stepper Content Host -->
+        <Grid x:Name="FirstRunStepHost" Margin="0,4,0,0">
+
+          <!-- Step 0: Language -->
+          <StackPanel x:Name="FirstRunStep0" Spacing="14" Visibility="Visible">
+            <StackPanel Spacing="6">
+              <TextBlock Text="Choose your language" FontSize="24" FontWeight="SemiBold" Foreground="#FFFFFFFF" HorizontalAlignment="Center" TextAlignment="Center"/>
+              <TextBlock Text="Select your preferred display language for NOVA." FontSize="13" Foreground="#BBA8CE" HorizontalAlignment="Center" TextAlignment="Center"/>
+            </StackPanel>
+
+            <!-- Active: English -->
+            <Border CornerRadius="14" Padding="18,14" Background="#24A87CFF" BorderBrush="#FFA87CFF" BorderThickness="1.5">
+              <Grid>
+                <StackPanel Spacing="2" HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="English" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFFFF"/>
+                  <TextBlock Text="Default interface language" FontSize="12" Foreground="#BBA8CE"/>
+                </StackPanel>
+                <FontIcon Glyph="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFA87CFF" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+
+            <!-- Disabled: Arabic -->
+            <Border CornerRadius="14" Padding="18,14" Background="#12FFFFFF" BorderBrush="#1FFFFFFF" BorderThickness="1" Opacity="0.52" IsHitTestVisible="False">
+              <Grid>
+                <StackPanel Spacing="2" HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="العربية" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFFFF"/>
+                  <TextBlock Text="Arabic" FontSize="12" Foreground="#BBA8CE"/>
+                </StackPanel>
+                <Border CornerRadius="10" Padding="10,4" Background="#22FFFFFF" HorizontalAlignment="Right" VerticalAlignment="Center">
+                  <TextBlock Text="Coming Soon (RTL)" FontSize="11" FontWeight="SemiBold" Foreground="#E6D6FF"/>
+                </Border>
+              </Grid>
+            </Border>
+          </StackPanel>
+
+          <!-- Step 1: Theme -->
+          <StackPanel x:Name="FirstRunStep1" Spacing="12" Visibility="Collapsed">
+            <StackPanel Spacing="6">
+              <TextBlock Text="Choose your theme" FontSize="24" FontWeight="SemiBold" Foreground="#FFFFFFFF" HorizontalAlignment="Center" TextAlignment="Center"/>
+              <TextBlock Text="Personalize how NOVA looks and adapts to your music." FontSize="13" Foreground="#BBA8CE" HorizontalAlignment="Center" TextAlignment="Center"/>
+            </StackPanel>
+
+            <!-- Active: Wallpaper -->
+            <Border CornerRadius="14" Padding="18,13" Background="#24A87CFF" BorderBrush="#FFA87CFF" BorderThickness="1.5">
+              <Grid>
+                <StackPanel Spacing="2" HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="Wallpaper" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFFFF"/>
+                  <TextBlock Text="Dynamic album &amp; wallpaper accent theme" FontSize="12" Foreground="#BBA8CE"/>
+                </StackPanel>
+                <FontIcon Glyph="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFA87CFF" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+
+            <!-- Disabled: Dark -->
+            <Border CornerRadius="14" Padding="18,13" Background="#12FFFFFF" BorderBrush="#1FFFFFFF" BorderThickness="1" Opacity="0.52" IsHitTestVisible="False">
+              <Grid>
+                <StackPanel Spacing="2" HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="Dark" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFFFF"/>
+                  <TextBlock Text="Pure obsidian dark mode" FontSize="12" Foreground="#BBA8CE"/>
+                </StackPanel>
+                <Border CornerRadius="10" Padding="10,4" Background="#22FFFFFF" HorizontalAlignment="Right" VerticalAlignment="Center">
+                  <TextBlock Text="Coming Soon" FontSize="11" FontWeight="SemiBold" Foreground="#E6D6FF"/>
+                </Border>
+              </Grid>
+            </Border>
+
+            <!-- Disabled: Light -->
+            <Border CornerRadius="14" Padding="18,13" Background="#12FFFFFF" BorderBrush="#1FFFFFFF" BorderThickness="1" Opacity="0.52" IsHitTestVisible="False">
+              <Grid>
+                <StackPanel Spacing="2" HorizontalAlignment="Left" VerticalAlignment="Center">
+                  <TextBlock Text="Light" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFFFF"/>
+                  <TextBlock Text="Crisp daylight surface" FontSize="12" Foreground="#BBA8CE"/>
+                </StackPanel>
+                <Border CornerRadius="10" Padding="10,4" Background="#22FFFFFF" HorizontalAlignment="Right" VerticalAlignment="Center">
+                  <TextBlock Text="Coming Soon" FontSize="11" FontWeight="SemiBold" Foreground="#E6D6FF"/>
+                </Border>
+              </Grid>
+            </Border>
+          </StackPanel>
+
+          <!-- Step 2: Music Folder -->
+          <StackPanel x:Name="FirstRunStep2" Spacing="10" Visibility="Collapsed">
+            <TextBlock Text="Welcome to NOVA" FontSize="26" FontWeight="SemiBold" Foreground="#FFFFFFFF" HorizontalAlignment="Center" TextAlignment="Center"/>
+            <TextBlock Text="Choose a folder containing your music to get started." FontSize="14" Foreground="#BBA8CE" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="380"/>
+            <Button x:Name="FirstRunAddFolderButton" Style="{StaticResource AddActionPillButtonStyle}" Height="44" MinHeight="44" CornerRadius="22" Padding="26,0" Margin="0,14,0,0" BorderBrush="#80E699FF" BorderThickness="1" HorizontalAlignment="Center" RenderTransformOrigin="0.5,0.5" Click="FirstRunAddFolder_Click">
+              <Button.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Color="#FFC954FF" Offset="0"/>
+                  <GradientStop Color="#FF7731DE" Offset="1"/>
+                </LinearGradientBrush>
+              </Button.Background>
+              <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                <FontIcon Glyph="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFFFF" VerticalAlignment="Center" Margin="0"/>
+                <TextBlock Text="Add Music Folder" Foreground="#FFFFFFFF" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,1.5"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="FirstRunSkipButton" Style="{StaticResource HomeChromeFreeButtonStyle}" Background="Transparent" BorderThickness="0" Padding="12,6" Margin="0,6,0,0" HorizontalAlignment="Center" Click="FirstRunSkip_Click">
+              <TextBlock Text="Skip for now" Foreground="#BBA8CE" FontSize="13" VerticalAlignment="Center"/>
+            </Button>
+          </StackPanel>
+        </Grid>
+
+        <!-- Stepper Navigation Buttons -->
+        <Grid Margin="0,8,0,0">
+          <Button x:Name="FirstRunBackButton" Style="{StaticResource HomeChromeFreeButtonStyle}" Background="Transparent" BorderThickness="0" Padding="14,8" HorizontalAlignment="Left" Visibility="Collapsed" Click="FirstRunBack_Click">
+            <TextBlock Text="Back" Foreground="#BBA8CE" FontSize="13" FontWeight="SemiBold"/>
+          </Button>
+          <Button x:Name="FirstRunContinueButton" Style="{StaticResource AddActionPillButtonStyle}" Height="40" MinHeight="40" CornerRadius="20" Padding="24,0" HorizontalAlignment="Right" BorderBrush="#80E699FF" BorderThickness="1" Click="FirstRunContinue_Click">
+            <Button.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFC954FF" Offset="0"/>
+                <GradientStop Color="#FF7731DE" Offset="1"/>
+              </LinearGradientBrush>
+            </Button.Background>
+            <TextBlock Text="Continue" Foreground="#FFFFFFFF" FontSize="13" FontWeight="SemiBold"/>
+          </Button>
+        </Grid>
+      </StackPanel>
+    </Grid>
+    <!-- Folders empty state, declared directly in XAML at the top of the
+         content area so its + Add Folder button is always hittable. -->
+    <Grid x:Name="FoldersEmptyOverlay" Canvas.ZIndex="160" Visibility="Collapsed" IsHitTestVisible="True">
+      <Border HorizontalAlignment="Center" VerticalAlignment="Center" MinWidth="380" MaxWidth="520" Padding="40,32"
+              CornerRadius="20" Background="#220E141B" BorderBrush="#26FFFFFF" BorderThickness="1">
+        <StackPanel HorizontalAlignment="Center">
+          <Border Width="64" Height="64" CornerRadius="32" Background="#1AFFFFFF" BorderBrush="#22FFFFFF" BorderThickness="1" HorizontalAlignment="Center">
+            <FontIcon Glyph="{StaticResource Icon.Folders}" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="#F5FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <TextBlock Text="No folders yet" FontSize="19" FontWeight="SemiBold" Foreground="#F5FFFFFF" HorizontalAlignment="Center" TextAlignment="Center" Margin="0,20,0,0"/>
+          <TextBlock Text="Click '+' to add a folder to your library." FontSize="13" Foreground="#A8FFFFFF" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="340" Margin="0,8,0,0"/>
+          <Button x:Name="FoldersEmptyAddFolderButton" Style="{StaticResource AddActionPillButtonStyle}" RenderTransformOrigin="0.5,0.5" HorizontalAlignment="Center" Margin="0,16,0,4" Click="AddManagedFolder_Click">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+              <FontIcon Glyph="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FF7CC4FF" VerticalAlignment="Center" Margin="0" />
+              <TextBlock Text="Add Folder" Foreground="#FFFFFFFF" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,1.5"/>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+      </Border>
+    </Grid>
+    <!-- Hidden Files empty state, static XAML for the same reason as Folders. -->
+    <Grid x:Name="HiddenFilesEmptyOverlay" Canvas.ZIndex="160" Visibility="Collapsed" IsHitTestVisible="True">
+      <Border HorizontalAlignment="Center" VerticalAlignment="Center" MinWidth="380" MaxWidth="520" Padding="40,32"
+              CornerRadius="20" Background="#220E141B" BorderBrush="#26FFFFFF" BorderThickness="1">
+        <StackPanel HorizontalAlignment="Center">
+          <Border Width="64" Height="64" CornerRadius="32" Background="#1AFFFFFF" BorderBrush="#22FFFFFF" BorderThickness="1" HorizontalAlignment="Center">
+            <FontIcon Glyph="{StaticResource Icon.Folders}" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="#F5FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <TextBlock Text="No hidden files found" FontSize="19" FontWeight="SemiBold" Foreground="#F5FFFFFF" HorizontalAlignment="Center" TextAlignment="Center" Margin="0,20,0,0"/>
+          <TextBlock Text="Hidden tracks will appear here." FontSize="13" Foreground="#A8FFFFFF" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="340" Margin="0,8,0,0"/>
+          <Button x:Name="HiddenFilesAddFilesButton" Style="{StaticResource AddActionPillButtonStyle}" RenderTransformOrigin="0.5,0.5" HorizontalAlignment="Center" Margin="0,16,0,4" Click="AddHiddenFiles_Click">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+              <FontIcon Glyph="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FF7CC4FF" VerticalAlignment="Center" Margin="0" />
+              <TextBlock Text="Add Files" Foreground="#FFFFFFFF" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,1.5"/>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+      </Border>
+    </Grid>
+    <Grid x:Name="PlaylistsOverlayGrid" Grid.Row="0" Grid.RowSpan="99" Grid.Column="0" Grid.ColumnSpan="99" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Margin="0" Canvas.ZIndex="50" Visibility="Collapsed">
+      <Border Background="#66000000" Tapped="PlaylistsBackdrop_Tapped" />
+      <Border HorizontalAlignment="Center" VerticalAlignment="Center" Width="820" MaxHeight="640" Background="#FF1A1D24" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="16" Padding="24" Tapped="PlaylistsPanel_Tapped">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+          </Grid.RowDefinitions>
+          <Grid Grid.Row="0" Margin="0,0,0,16">
+            <TextBlock Text="Playlists" FontSize="16" FontWeight="SemiBold" Foreground="#FFFFFFFF" VerticalAlignment="Center" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+              <Button x:Name="PlaylistsPopupNewPlaylistButton" Style="{StaticResource AddActionPillButtonStyle}" ToolTipService.ToolTip="Create a new playlist" Click="NewPlaylist_Click" Margin="0,0,10,0">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                  <FontIcon Glyph="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FF7CC4FF" VerticalAlignment="Center" Margin="0" />
+                  <TextBlock Text="New Playlist" Foreground="#FFFFFFFF" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,1.5" />
+                </StackPanel>
+              </Button>
+              <Button Width="34" Height="34" Padding="0" CornerRadius="17" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Click="PlaylistsClose_Click" ToolTipService.ToolTip="Close">
+                <FontIcon Glyph="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FFFFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              </Button>
+            </StackPanel>
+          </Grid>
+          <ContentControl x:Name="PlaylistsPopupHost" Grid.Row="1" />
+          <!-- Unified empty state (same card as Home) whenever there are no playlists. -->
+          <Border x:Name="PlaylistsPopupEmpty" Grid.Row="1" Canvas.ZIndex="2" CornerRadius="20" Padding="28,20" Margin="8,8,8,12"
+                  Background="#220E141B" BorderBrush="#26FFFFFF" BorderThickness="1" Visibility="Collapsed"
+                  HorizontalAlignment="Stretch" VerticalAlignment="Top">
+            <StackPanel HorizontalAlignment="Center">
+              <Border Width="64" Height="64" CornerRadius="32" Background="#1AFFFFFF" BorderBrush="#22FFFFFF" BorderThickness="1" HorizontalAlignment="Center">
+                <FontIcon Glyph="{StaticResource Icon.Playlists}" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="#F5FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <TextBlock Text="No playlists yet" FontSize="19" FontWeight="SemiBold" Foreground="#F5FFFFFF" HorizontalAlignment="Center" TextAlignment="Center" Margin="0,20,0,0"/>
+              <TextBlock Text="Create custom playlists to organize your favorite songs." FontSize="13" Foreground="#A8FFFFFF" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="340" Margin="0,8,0,0"/>
+              <Button x:Name="PlaylistsPopupCreateFirstButton" Style="{StaticResource AddActionPillButtonStyle}" HorizontalAlignment="Center" Margin="0,16,0,4" Click="NewPlaylist_Click">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                  <FontIcon Glyph="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FF7CC4FF" VerticalAlignment="Center" Margin="0" />
+                  <TextBlock Text="Create First Playlist" Foreground="#FFFFFFFF" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,1.5"/>
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </Border>
+    </Grid>
+    <Canvas x:Name="HeroTransitionCanvas"
+            Grid.Row="0"
+            Grid.RowSpan="99"
+            Grid.Column="0"
+            Grid.ColumnSpan="99"
+            Visibility="Visible"
+            Opacity="1"
+            Margin="0"
+            IsHitTestVisible="False"
+            HorizontalAlignment="Stretch"
+            VerticalAlignment="Stretch"
+            Canvas.ZIndex="999">
+      <Border x:Name="PlaylistMorphBorder" Width="256" Height="256" Canvas.Left="0" Canvas.Top="0" Canvas.ZIndex="999" CornerRadius="0" RenderTransformOrigin="0,0" Visibility="Visible" Opacity="0" IsHitTestVisible="False">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#FF4A7BF7" Offset="0" />
+            <GradientStop Color="#FF6C47E8" Offset="1" />
+          </LinearGradientBrush>
+        </Border.Background>
+        <Grid>
+                <Grid>
+                <Grid>
+                <Path Data="M3,4 C3,3.45 3.45,3 4,3 L15,3 C15.55,3 16,3.45 16,4 C16,4.55 15.55,5 15,5 L4,5 C3.45,5 3,4.55 3,4 Z M3,9 C3,8.45 3.45,8 4,8 L13,8 C13.55,8 14,8.45 14,9 C14,9.55 13.55,10 13,10 L4,10 C3.45,10 3,9.55 3,9 Z M3,14 C3,13.45 3.45,13 4,13 L11,13 C11.55,13 12,13.45 12,14 C12,14.55 11.55,15 11,15 L4,15 C3.45,15 3,14.55 3,14 Z M16,11.5 C15.45,11.15 14.75,11.55 14.75,12.2 L14.75,19.8 C14.75,20.45 15.45,20.85 16,20.5 L21.8,16.7 C22.3,16.35 22.3,15.65 21.8,15.3 Z" Fill="#FFFFFFFF" Stretch="Uniform" Width="110" Height="110" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                <Border x:Name="PlaylistMorphScrim" Background="#FF000000" Opacity="0" IsHitTestVisible="False" />
+              </Grid>
+              </Grid>
+              </Grid>
+      </Border>
+    </Canvas>
+  </Grid>
+</Window>

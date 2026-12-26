@@ -1,0 +1,19 @@
+<UserControl x:Class="MusicPlayer.WinUI.Controls.WallpaperBackdrop"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:canvas="using:Microsoft.Graphics.Canvas.UI.Xaml"
+    Background="Transparent">
+  <Grid Background="#FF13161C" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+    <canvas:CanvasControl x:Name="WallpaperCanvas" Draw="WallpaperCanvas_Draw" ClearColor="Transparent" IsHitTestVisible="False" />
+    <Border x:Name="BackdropDimOverlay" Background="#FF000000" Opacity="0" IsHitTestVisible="False" />
+    <Border x:Name="BackdropTint" IsHitTestVisible="False">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Color="#4D15181F" Offset="0" />
+          <GradientStop Color="#33181B24" Offset="0.5" />
+          <GradientStop Color="#59111318" Offset="1" />
+        </LinearGradientBrush>
+      </Border.Background>
+    </Border>
+  </Grid>
+</UserControl>

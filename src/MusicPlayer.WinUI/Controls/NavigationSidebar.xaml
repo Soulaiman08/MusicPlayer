@@ -1,0 +1,84 @@
+<UserControl x:Class="MusicPlayer.WinUI.Controls.NavigationSidebar"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Width="216" MinWidth="216" MaxWidth="216" HorizontalAlignment="Left">
+  <UserControl.Resources>
+    <Style x:Key="SidebarItemButtonStyle" TargetType="Button">
+      <Setter Property="UseSystemFocusVisuals" Value="False" />
+      <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+      <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid Background="Transparent">
+              <Border Margin="7,0,7,0"
+                      Height="36"
+                      VerticalAlignment="Center"
+                      Background="{TemplateBinding Background}"
+                      CornerRadius="{TemplateBinding CornerRadius}" />
+              <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </UserControl.Resources>
+  <Grid x:Name="SidebarCapsule" Width="216" Margin="0" HorizontalAlignment="Left" VerticalAlignment="Stretch" Background="Transparent">
+    <Border x:Name="FrostedBackdropHost" Background="Transparent" IsHitTestVisible="False" Canvas.ZIndex="0"/>
+    <Border Background="{StaticResource DS.SidebarAeroSurfaceSheen}" IsHitTestVisible="False" Canvas.ZIndex="0"/>
+    <Border Height="44" VerticalAlignment="Top" Background="{StaticResource DS.SidebarTopSheen}" IsHitTestVisible="False" Canvas.ZIndex="0"/>
+    <!-- ONE shared selection pill for the whole sidebar (nav list AND fixed
+         Settings footer), so it slides between them. -->
+    <Canvas x:Name="SelectionIndicatorCanvas" IsHitTestVisible="False" Canvas.ZIndex="1">
+      <Grid x:Name="SelectionIndicatorHost" Width="216" Height="40" Visibility="Collapsed" Opacity="0" IsHitTestVisible="False">
+        <Grid.RenderTransform><TranslateTransform /></Grid.RenderTransform>
+        <Grid x:Name="SelectionPillClipHost" Margin="7,0,7,0" Height="36" VerticalAlignment="Center" Background="Transparent" IsHitTestVisible="False">
+          <Border x:Name="SelectionPillFill" CornerRadius="12" Background="#24FFFFFF" IsHitTestVisible="False" />
+          <Border x:Name="SelectionAccent" Width="3.5" VerticalAlignment="Stretch" HorizontalAlignment="Left" Background="#60A5FA" IsHitTestVisible="False" />
+          <Border x:Name="SelectionPillBorderHost" Background="Transparent" IsHitTestVisible="False" />
+        </Grid>
+      </Grid>
+    </Canvas>
+    <Grid x:Name="SidebarContentGrid" Padding="0" Canvas.ZIndex="2">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <!-- No inner CornerRadius: the outer sidebar pill owns the curves, so
+           there is no rounded seam right above the flat Settings divider. -->
+      <ScrollViewer x:Name="ItemsScrollViewer" Grid.Row="0" VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" IsTabStop="False">
+        <Grid x:Name="ItemsScrollContent">
+        <!-- Inner spacing lives on the buttons panel, NOT on the indicator's
+             coordinate host, so the halo stays aligned with each button. -->
+        <StackPanel x:Name="ItemsHost" Margin="0,6,0,2" Spacing="0">
+          <Button x:Name="NavHome" Style="{StaticResource SidebarItemButtonStyle}" Tag="home" Content="Home" Click="NavigationButton_Click"/>
+          <Button x:Name="NavSongs" Style="{StaticResource SidebarItemButtonStyle}" Tag="songs" Content="All Songs" Click="NavigationButton_Click"/>
+          <Button x:Name="NavFolders" Style="{StaticResource SidebarItemButtonStyle}" Tag="folders" Content="Folders" Click="NavigationButton_Click"/>
+          <Button x:Name="NavPlaylists" Style="{StaticResource SidebarItemButtonStyle}" Tag="playlists" Content="Playlists" Click="NavigationButton_Click"/>
+          <Button x:Name="NavFavorites" Style="{StaticResource SidebarItemButtonStyle}" Tag="favorites" Content="Favorites" Click="NavigationButton_Click"/>
+          <Button x:Name="NavRecent" Style="{StaticResource SidebarItemButtonStyle}" Tag="recent" Content="Recent Play" Click="NavigationButton_Click"/>
+          <Border x:Name="SidebarNavSeparator" Height="1" Background="#22FFFFFF" HorizontalAlignment="Stretch" Margin="10,6,10,6"/>
+          <Button x:Name="NavEqualizer" Style="{StaticResource SidebarItemButtonStyle}" Tag="equalizer" Content="Equalizer" Click="NavigationButton_Click"/>
+          <Button x:Name="NavSoundEffects" Style="{StaticResource SidebarItemButtonStyle}" Tag="sound_effects" Content="Sound Effects" Click="NavigationButton_Click"/>
+          <Button x:Name="NavThemes" Style="{StaticResource SidebarItemButtonStyle}" Tag="themes" Content="Themes &amp; Wallpaper" Click="NavigationButton_Click"/>
+          <Button x:Name="NavSleepTimer" Style="{StaticResource SidebarItemButtonStyle}" Tag="sleep_timer" Content="Sleep Timer" Click="NavigationButton_Click"/>
+        </StackPanel>
+        </Grid>
+      </ScrollViewer>
+      <StackPanel Grid.Row="1" Spacing="0" Padding="0,0,0,6">
+        <Border x:Name="SidebarFooterSeparator" Height="1" Background="#22FFFFFF" HorizontalAlignment="Stretch" Margin="10,0,10,6"/>
+        <Button x:Name="NavSettings" Style="{StaticResource SidebarItemButtonStyle}" Tag="settings" Content="Settings" Click="NavigationButton_Click"/>
+      </StackPanel>
+    </Grid>
+    <Border x:Name="SidebarOuterBorderHost" Background="Transparent" IsHitTestVisible="False" Canvas.ZIndex="3" />
+  </Grid>
+</UserControl>

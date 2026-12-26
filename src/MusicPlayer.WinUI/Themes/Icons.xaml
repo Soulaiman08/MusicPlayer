@@ -1,0 +1,26 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <x:String x:Key="Icon.ToggleSidebar">&#xE189;</x:String>
+  <x:String x:Key="Icon.Back">&#xE72B;</x:String>
+  <x:String x:Key="Icon.Home">&#xE80F;</x:String>
+  <x:String x:Key="Icon.Tracks">&#xE8D6;</x:String>
+  <x:String x:Key="Icon.Folders">&#xE8B7;</x:String>
+  <x:String x:Key="Icon.Playlists">&#xE8A5;</x:String>
+  <x:String x:Key="Icon.Favorites">&#xE006;</x:String>
+  <x:String x:Key="Icon.Recent">&#xE823;</x:String>
+  <x:String x:Key="Icon.Added">&#xE710;</x:String>
+  <x:String x:Key="Icon.MostPlayed">&#xE734;</x:String>
+  <x:String x:Key="Icon.Hidden">&#xE8A5;</x:String>
+  <x:String x:Key="Icon.Appearance">&#xE790;</x:String>
+  <x:String x:Key="Icon.Exit">&#xE8BB;</x:String>
+  <x:String x:Key="Icon.Search">&#xE721;</x:String>
+  <x:String x:Key="Icon.More">&#xE712;</x:String>
+  <x:String x:Key="Icon.Previous">&#xE892;</x:String>
+  <x:String x:Key="Icon.Next">&#xE893;</x:String>
+  <x:String x:Key="Icon.Play">&#xE768;</x:String>
+  <x:String x:Key="Icon.Pause">&#xE769;</x:String>
+  <x:String x:Key="Icon.Favorite">&#xE734;</x:String>
+  <x:String x:Key="Icon.Queue">&#xE90B;</x:String>
+  <x:String x:Key="Icon.Equalizer">&#xE9E9;</x:String>
+  <x:String x:Key="Icon.SoundEffects">&#xE8D6;</x:String>
+</ResourceDictionary>

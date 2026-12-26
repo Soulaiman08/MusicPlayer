@@ -1,0 +1,66 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <!-- Keep the unpackaged WinUI app launchable on machines without a separately installed Windows App Runtime. -->
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>false</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Platforms>x64</Platforms>
+    <!-- NOVA rebrand: the compiled binary is NOVA.exe (also sidesteps
+         Explorer's stale icon cache for the old MusicPlayer.WinUI.exe). -->
+    <AssemblyName>NOVA</AssemblyName>
+    <RootNamespace>MusicPlayer.WinUI</RootNamespace>
+    <!-- NOVA rebrand: multi-size icon generated from the NOVA mark (16-256px). -->
+    <ApplicationIcon>Assets\NOVA.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.WinUI.Lottie" Version="8.2.250604" />
+    <ProjectReference Include="..\MusicPlayer.Core\MusicPlayer.Core.csproj" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.4.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="..\MusicPlayer\Assets\default_album.png">
+      <Link>Assets\default_album.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\NOVA.ico">
+      <Link>Assets\NOVA.ico</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\nova_splash_logo.png">
+      <Link>Assets\nova_splash_logo.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\nova_part_eq.png">
+      <Link>Assets\nova_part_eq.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\nova_part_note.png">
+      <Link>Assets\nova_part_note.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\nova_part_play.png">
+      <Link>Assets\nova_part_play.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\nova_orbit_back.json">
+      <Link>Assets\nova_orbit_back.json</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\nova_orbit_front.json">
+      <Link>Assets\nova_orbit_front.json</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\MusicPlayer\Wallpaper\**\*.*">
+      <Link>Wallpaper\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+</Project>
