@@ -97,7 +97,6 @@ desktop.ini
 /LaunchFixtureNoArt.bat
 /docs/*.md
 fixtures/
-src/MusicPlayer.Core
 src/MusicPlayer.WinUI
 src/MusicPlayer/artifacts
 src/MusicPlayer.WinUI/artifacts
