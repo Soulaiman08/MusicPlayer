@@ -215,10 +215,35 @@ public sealed partial class NavigationSidebar : UserControl
     private void NavigationSidebar_SizeChanged(object sender, SizeChangedEventArgs e) =>
         UpdateHitTestClip(IsExpanded || _activePaneBatch is not null);
 
+    private double _lastFrostedWidth = -1;
+    private double _lastFrostedHeight = -1;
+    private bool _isInteractiveResize;
+
+    public void SetInteractiveResize(bool active)
+    {
+        if (_isInteractiveResize == active) return;
+        _isInteractiveResize = active;
+        if (!active && _animProps is null && FrostedBackdropHost.ActualWidth > 0 && FrostedBackdropHost.ActualHeight > 0)
+        {
+            double w = FrostedBackdropHost.ActualWidth;
+            double h = FrostedBackdropHost.ActualHeight;
+            if (Math.Abs(w - _lastFrostedWidth) >= 1.0 || Math.Abs(h - _lastFrostedHeight) >= 1.0)
+            {
+                _lastFrostedWidth = w;
+                _lastFrostedHeight = h;
+                _frostedGlass?.UpdateSize(w, h);
+            }
+        }
+    }
+
     private void FrostedBackdropHost_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_animProps is null)
-            _frostedGlass?.UpdateSize(e.NewSize.Width, e.NewSize.Height);
+        if (_isInteractiveResize || _animProps is not null) return;
+        if (Math.Abs(e.NewSize.Width - _lastFrostedWidth) < 1.0 && Math.Abs(e.NewSize.Height - _lastFrostedHeight) < 1.0)
+            return;
+        _lastFrostedWidth = e.NewSize.Width;
+        _lastFrostedHeight = e.NewSize.Height;
+        _frostedGlass?.UpdateSize(e.NewSize.Width, e.NewSize.Height);
     }
 
     private void SidebarCapsule_SizeChanged(object sender, SizeChangedEventArgs e)

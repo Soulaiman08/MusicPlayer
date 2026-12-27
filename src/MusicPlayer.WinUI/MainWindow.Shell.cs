@@ -19,7 +19,7 @@ public sealed partial class MainWindow
     private FrameworkElement MainTitleBarDragRegion =>
         TopBarHost.Visibility == Visibility.Visible ? MainShellCaptionDragRegion : HomeCaptionDragRegion;
 
-    private void RootGrid_TitleBarLoaded(object sender, RoutedEventArgs e)
+    private void InitializeTitleBarAfterShellLoaded()
     {
         AttachTitleBarRegionEvents();
         _platform.EnsureChildWindowHooks();
@@ -42,9 +42,12 @@ public sealed partial class MainWindow
         MainShellCaptionDragRegion.SizeChanged += TitleBarRegion_SizeChanged;
         RootGrid.SizeChanged += TitleBarRegion_SizeChanged;
         NavigationSidebar.SizeChanged += TitleBarRegion_SizeChanged;
-        NowPlayingSurface.Loaded += NowPlayingSurface_Loaded;
-        NowPlayingSurface.BackButton.SizeChanged += TitleBarRegion_SizeChanged;
-        NowPlayingSurface.QueueButton.SizeChanged += TitleBarRegion_SizeChanged;
+        if (NowPlayingSurface is not null)
+        {
+            NowPlayingSurface.Loaded += NowPlayingSurface_Loaded;
+            NowPlayingSurface.BackButton.SizeChanged += TitleBarRegion_SizeChanged;
+            NowPlayingSurface.QueueButton.SizeChanged += TitleBarRegion_SizeChanged;
+        }
     }
 
     private void DetachTitleBarRegionEvents()
@@ -55,15 +58,19 @@ public sealed partial class MainWindow
         MainShellCaptionDragRegion.SizeChanged -= TitleBarRegion_SizeChanged;
         RootGrid.SizeChanged -= TitleBarRegion_SizeChanged;
         NavigationSidebar.SizeChanged -= TitleBarRegion_SizeChanged;
-        NowPlayingSurface.Loaded -= NowPlayingSurface_Loaded;
-        NowPlayingSurface.BackButton.SizeChanged -= TitleBarRegion_SizeChanged;
-        NowPlayingSurface.QueueButton.SizeChanged -= TitleBarRegion_SizeChanged;
+        if (NowPlayingSurface is not null)
+        {
+            NowPlayingSurface.Loaded -= NowPlayingSurface_Loaded;
+            NowPlayingSurface.BackButton.SizeChanged -= TitleBarRegion_SizeChanged;
+            NowPlayingSurface.QueueButton.SizeChanged -= TitleBarRegion_SizeChanged;
+        }
     }
 
     private void TitleBarRegion_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        if (_platform.IsInteractiveResize) return;
         SynchronizeSidebarOverlayBounds();
-        UpdateNativeTitleBarRegions(_fullPlayerCaptionActive);
+        QueueTitleBarRefresh();
     }
 
     private void QueueInitialTitleBarRefresh()
@@ -96,71 +103,16 @@ public sealed partial class MainWindow
     {
         double sidebarWidth = NavigationSidebar.IsExpanded ? 216d : 52d;
         double sidebarRight = NavigationSidebar.Margin.Left + sidebarWidth;
+        var current = HomeCaptionDragRegion.Margin;
+        if (Math.Abs(current.Left - sidebarRight) <= 0.5 && current.Top == 0 && current.Right == 138 && current.Bottom == 0)
+            return;
         HomeCaptionDragRegion.Margin = new Thickness(sidebarRight, 0, 138, 0);
     }
 
     private void UpdateNativeTitleBarRegions(bool fullPlayerOpen, bool force = false)
     {
-        if (RootGrid.XamlRoot is null) return;
-        var captionRects = new List<RectInt32>(1);
-        var passthroughRects = new List<RectInt32>(fullPlayerOpen ? 2 : 0);
-        double scale = RootGrid.XamlRoot.RasterizationScale;
-
-        if (fullPlayerOpen)
-        {
-            Rect? back = GetClientBounds(NowPlayingSurface.BackButton);
-            Rect? queue = GetClientBounds(NowPlayingSurface.QueueButton);
-            if (back is { } backBounds && queue is { } queueBounds && queueBounds.X > backBounds.Right)
-            {
-                // These controls sit in the extended title-bar band. Explicitly
-                // classify their physical bounds as client content so Windows
-                // never treats their clicks as caption input.
-                passthroughRects.Add(ToPhysicalRect(backBounds, scale));
-                passthroughRects.Add(ToPhysicalRect(queueBounds, scale));
-                int left = (int)Math.Ceiling(backBounds.Right * scale);
-                int right = (int)Math.Floor(queueBounds.X * scale);
-                int height = 44;
-                if (right > left && height > 0)
-                    captionRects.Add(new RectInt32 { X = left, Y = 0, Width = right - left, Height = height });
-            }
-        }
-        else if (GetClientBounds(MainTitleBarDragRegion) is { } mainBounds)
-        {
-            if (TopBarHost.Visibility == Visibility.Visible)
-            {
-                double maxRight = Math.Max(mainBounds.X, RootGrid.ActualWidth - 138);
-                if (mainBounds.Right > maxRight)
-                    mainBounds = new Rect(mainBounds.X, mainBounds.Y, Math.Max(0, maxRight - mainBounds.X), mainBounds.Height);
-            }
-            if (mainBounds.Width > 0 && mainBounds.Height > 0)
-                captionRects.Add(ToPhysicalRect(mainBounds, scale));
-        }
-
-        if (force || !RectListsEqual(_lastCaptionRects, captionRects))
-        {
-            _nonClientPointerSource.SetRegionRects(NonClientRegionKind.Caption, captionRects.ToArray());
-            _lastCaptionRects = captionRects.ToArray();
-        }
-
-        if (force || !RectListsEqual(_lastPassthroughRects, passthroughRects))
-        {
-            _nonClientPointerSource.SetRegionRects(NonClientRegionKind.Passthrough, passthroughRects.ToArray());
-            _lastPassthroughRects = passthroughRects.ToArray();
-        }
-
-        Rect? GetClientBounds(FrameworkElement element)
-        {
-            if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0 || element.ActualHeight <= 0)
-                return null;
-            try
-            {
-                return element.TransformToVisual(RootGrid).TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
-            }
-            catch (InvalidOperationException)
-            {
-                return null;
-            }
-        }
+        // SetTitleBar(AppTitleBar) in MainWindow.xaml.cs is the sole owner of
+        // NonClientRegionKind.Caption; do not overwrite it with manual SetRegionRects.
     }
 
     private static RectInt32 ToPhysicalRect(Rect rect, double scale)

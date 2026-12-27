@@ -60,9 +60,11 @@
                       Height="210"
                       HorizontalAlignment="Center"
                       VerticalAlignment="Center"
+                      UseLayoutRounding="True"
                       IsHitTestVisible="False">
                     <!-- Luminous purple radial glow backdrop -->
                     <Ellipse x:Name="LogoGlowBackdrop"
+                             Canvas.ZIndex="0"
                              Width="220"
                              Height="220"
                              Margin="-5,-5,0,0"
@@ -79,36 +81,41 @@
                     </Ellipse>
 
                     <!-- Equalizer columns + soft glow/shadow -->
-                    <Grid x:Name="PartEqContainer" Width="210" Height="210">
-                        <Canvas x:Name="EqShadowHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                    <Grid x:Name="PartEqContainer" Canvas.ZIndex="1" Width="210" Height="210" UseLayoutRounding="True">
+                        <Canvas x:Name="EqShadowHost" Canvas.ZIndex="0" Width="210" Height="210" IsHitTestVisible="False"/>
                         <Image x:Name="PartEqReferenceImage"
+                               Canvas.ZIndex="1"
                                Source="ms-appx:///Assets/nova_part_eq.png"
                                Width="210"
                                Height="210"
-                               Opacity="0.005"
+                               Opacity="1"
                                Stretch="Uniform"
                                IsHitTestVisible="False"/>
-                        <Grid x:Name="PartEqHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                        <Grid x:Name="PartEqHost" Canvas.ZIndex="2" Width="210" Height="210" Visibility="Collapsed" IsHitTestVisible="False"/>
                     </Grid>
 
                     <!-- Play Triangle (tucked behind Note initially, emerges cleanly with droplet bounce) -->
-                    <Grid x:Name="PartPlayContainer" Width="210" Height="210">
-                        <Canvas x:Name="PlayShadowHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                    <Grid x:Name="PartPlayContainer" Canvas.ZIndex="2" Width="210" Height="210" UseLayoutRounding="True">
+                        <Canvas x:Name="PlayShadowHost" Canvas.ZIndex="0" Width="210" Height="210" IsHitTestVisible="False"/>
                         <Image x:Name="PartPlayImage"
+                               Canvas.ZIndex="1"
                                Source="ms-appx:///Assets/nova_part_play.png"
                                Width="210"
                                Height="210"
+                               Opacity="1"
                                Stretch="Uniform"
                                IsHitTestVisible="False"/>
                     </Grid>
 
                     <!-- Music Note + magenta-violet ambient glow -->
-                    <Grid x:Name="PartNoteContainer" Width="210" Height="210">
-                        <Canvas x:Name="NoteShadowHost" Width="210" Height="210" IsHitTestVisible="False"/>
+                    <Grid x:Name="PartNoteContainer" Canvas.ZIndex="3" Width="210" Height="210" UseLayoutRounding="True">
+                        <Canvas x:Name="NoteShadowHost" Canvas.ZIndex="0" Width="210" Height="210" IsHitTestVisible="False"/>
                         <Image x:Name="PartNoteImage"
+                               Canvas.ZIndex="1"
                                Source="ms-appx:///Assets/nova_part_note.png"
                                Width="210"
                                Height="210"
+                               Opacity="1"
                                Stretch="Uniform"
                                IsHitTestVisible="False"/>
                     </Grid>

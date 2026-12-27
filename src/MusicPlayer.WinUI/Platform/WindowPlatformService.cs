@@ -24,11 +24,14 @@ public sealed class WindowPlatformService : IDisposable
     private const int ScMove = 0xF010;
     private const int PointerFlagFirstButton = 0x0010;
     private const uint WmGetMinMaxInfo = 0x0024;
+    private const uint WmWindowPosChanging = 0x0046;
     private const uint WmSizing = 0x0214;
+    private const uint SwpShowWindow = 0x0040;
     private const uint WmEnterSizeMove = 0x0231;
     private const uint WmExitSizeMove = 0x0232;
     private const uint WmDpiChanged = 0x02E0;
     private const uint WmNcDestroy = 0x0082;
+    private const int GclpHbrBackground = -10;
     private const uint SubclassId = 0x4D505731;
     private const uint ChildSubclassId = 0x4D505732;
     private const int MinimumWidthDip = 1116;
@@ -56,6 +59,18 @@ public sealed class WindowPlatformService : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left; public int Top; public int Right; public int Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowPos
+    {
+        public nint Hwnd;
+        public nint HwndInsertAfter;
+        public int X;
+        public int Y;
+        public int Cx;
+        public int Cy;
+        public uint Flags;
+    }
+
     private readonly FrameworkElement _layoutRoot;
     private readonly SubclassProc _callback;
     private readonly SubclassProc _childCallback;
@@ -63,9 +78,12 @@ public sealed class WindowPlatformService : IDisposable
     private readonly string _boundsFile;
     private bool _disposed;
     private AppWindow? _appWindow;
+    private static nint s_splashBackgroundBrush;
     private PointInt32 _normalPosition;
     private SizeInt32 _normalSize;
     private bool _hasNormalBounds;
+    private bool _wasMinimized;
+    private bool _suppressInitialShow;
 
     public nint WindowHandle { get; }
     public uint CurrentDpi
@@ -81,6 +99,9 @@ public sealed class WindowPlatformService : IDisposable
         : default;
     public event Action<uint, nint, nint>? MessageReceived;
     public event Action<int, int>? ClientPointerPressed;
+    public event Action? InteractiveResizeStarted;
+    public event Action? InteractiveResizeCompleted;
+    public event Action? WindowRestored;
     public bool IsInteractiveResize { get; private set; }
 
     public WindowPlatformService(Window window, FrameworkElement layoutRoot)
@@ -106,22 +127,40 @@ public sealed class WindowPlatformService : IDisposable
         presenter.IsMinimizable = true;
         presenter.SetBorderAndTitleBar(true, true);
 
-        var titleBar = _appWindow.TitleBar;
-        titleBar.ExtendsContentIntoTitleBar = true;
-        titleBar.ButtonBackgroundColor = Windows.UI.Color.FromArgb(0, 19, 22, 28);
-        titleBar.ButtonInactiveBackgroundColor = Windows.UI.Color.FromArgb(0, 19, 22, 28);
-        titleBar.ButtonForegroundColor = Windows.UI.Color.FromArgb(255, 241, 243, 248);
-        titleBar.ButtonInactiveForegroundColor = Windows.UI.Color.FromArgb(255, 154, 163, 178);
-        titleBar.ButtonHoverBackgroundColor = Windows.UI.Color.FromArgb(36, 255, 255, 255);
-        titleBar.ButtonPressedBackgroundColor = Windows.UI.Color.FromArgb(58, 255, 255, 255);
-        titleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+        if (AppWindowTitleBar.IsCustomizationSupported())
+        {
+            var titleBar = _appWindow.TitleBar;
+            titleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+            titleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            titleBar.ButtonForegroundColor = Microsoft.UI.Colors.White;
+            titleBar.ButtonInactiveForegroundColor = Windows.UI.Color.FromArgb(160, 255, 255, 255);
+            titleBar.ButtonHoverBackgroundColor = Windows.UI.Color.FromArgb(35, 255, 255, 255);
+            titleBar.ButtonHoverForegroundColor = Microsoft.UI.Colors.White;
+            titleBar.ButtonPressedBackgroundColor = Windows.UI.Color.FromArgb(65, 255, 255, 255);
+            titleBar.ButtonPressedForegroundColor = Microsoft.UI.Colors.White;
+        }
+
+        // Paint the Win32 window class background with #FF0B0812 (COLORREF 0x0012080B)
+        // before Activate() so the native Windows open animation shows #FF0B0812
+        // instead of #000000 black before WinUI 3 commits its first frame.
+        if (s_splashBackgroundBrush == 0)
+            s_splashBackgroundBrush = CreateSolidBrush(0x0012080Bu);
+        if (s_splashBackgroundBrush != 0)
+            SetClassLongPtr(WindowHandle, GclpHbrBackground, s_splashBackgroundBrush);
 
         _appWindow.Changed += OnAppWindowChanged;
+        _suppressInitialShow = true;
         if (!SetWindowSubclass(WindowHandle, _callback, SubclassId, 0))
             throw new InvalidOperationException($"Could not install the window message hook (Win32 {Marshal.GetLastWin32Error()}).");
 
-        EnsureChildWindowHooks();
         RestoreBounds();
+    }
+
+    public void ShowAfterFirstFrame()
+    {
+        if (!_suppressInitialShow) return;
+        _suppressInitialShow = false;
+        _appWindow?.Show();
     }
 
     public void EnsureChildWindowHooks()
@@ -163,8 +202,24 @@ public sealed class WindowPlatformService : IDisposable
         bool forwarded = false;
         try
         {
+            if (message == WmWindowPosChanging && _suppressInitialShow && lParam != 0)
+            {
+                var pos = Marshal.PtrToStructure<WindowPos>(lParam);
+                if ((pos.Flags & SwpShowWindow) != 0)
+                {
+                    pos.Flags &= ~SwpShowWindow;
+                    Marshal.StructureToPtr(pos, lParam, false);
+                }
+            }
+
             if (message == WmEnterSizeMove)
-                IsInteractiveResize = true;
+            {
+                if (!IsInteractiveResize)
+                {
+                    IsInteractiveResize = true;
+                    DispatcherQueue.GetForCurrentThread()?.TryEnqueue(() => InteractiveResizeStarted?.Invoke());
+                }
+            }
 
             if (message == WmSizing)
             {
@@ -190,7 +245,14 @@ public sealed class WindowPlatformService : IDisposable
             if (message is 0x800 or 0x0312) MessageReceived?.Invoke(message, wParam, lParam);
             if (message == WmDpiChanged)
                 DispatcherQueue.GetForCurrentThread()?.TryEnqueue(UpdateLayoutForDpi);
-            if (message == WmExitSizeMove || message == WmNcDestroy)
+            if (message == WmExitSizeMove)
+            {
+                bool wasResizing = IsInteractiveResize;
+                IsInteractiveResize = false;
+                if (wasResizing)
+                    DispatcherQueue.GetForCurrentThread()?.TryEnqueue(() => InteractiveResizeCompleted?.Invoke());
+            }
+            if (message == WmNcDestroy)
                 IsInteractiveResize = false;
             return result;
         }
@@ -216,12 +278,32 @@ public sealed class WindowPlatformService : IDisposable
     {
         // Keep size/position callbacks free of disk I/O. Persist only on close,
         // matching the WPF shell and avoiding work during continuous resize.
-        if (sender.Presenter is OverlappedPresenter presenter &&
-            presenter.State != OverlappedPresenterState.Maximized && presenter.State != OverlappedPresenterState.Minimized)
+        if (sender.Presenter is OverlappedPresenter presenter)
         {
-            _normalPosition = sender.Position;
-            _normalSize = sender.Size;
-            _hasNormalBounds = true;
+            if (presenter.State == OverlappedPresenterState.Minimized)
+            {
+                _wasMinimized = true;
+            }
+            else
+            {
+                if (_wasMinimized)
+                {
+                    _wasMinimized = false;
+                    DispatcherQueue.GetForCurrentThread()?.TryEnqueue(() =>
+                    {
+                        if (_disposed) return;
+                        _layoutRoot.InvalidateMeasure();
+                        _layoutRoot.InvalidateArrange();
+                        WindowRestored?.Invoke();
+                    });
+                }
+                if (presenter.State != OverlappedPresenterState.Maximized)
+                {
+                    _normalPosition = sender.Position;
+                    _normalSize = sender.Size;
+                    _hasNormalBounds = true;
+                }
+            }
         }
     }
 
@@ -361,6 +443,42 @@ public sealed class WindowPlatformService : IDisposable
         Y = unchecked((short)((lParam.ToInt64() >> 16) & 0xFFFF))
     };
 
+    public void DumpForensicState(string stage)
+    {
+        if (WindowHandle == 0) return;
+        nint style = GetWindowLongPtr(WindowHandle, -16);   // GWL_STYLE
+        nint exStyle = GetWindowLongPtr(WindowHandle, -20); // GWL_EXSTYLE
+        long s = style.ToInt64();
+        long ex = exStyle.ToInt64();
+        bool hasThickFrame = (s & 0x00040000) != 0;
+        bool hasCaption = (s & 0x00C00000) == 0x00C00000;
+        bool hasNoRedir = (ex & 0x00200000) != 0;
+        bool hasLayered = (ex & 0x00080000) != 0;
+
+        bool customSupported = AppWindowTitleBar.IsCustomizationSupported();
+        bool extends = _appWindow?.TitleBar.ExtendsContentIntoTitleBar ?? false;
+
+        int ncRendering = -1;
+        int hrNc = DwmGetWindowAttribute(WindowHandle, 1, out ncRendering, sizeof(int));
+        int hrExt = DwmGetWindowAttribute(WindowHandle, 9, out Rect extBounds, Marshal.SizeOf<Rect>());
+        GetWindowRect(WindowHandle, out Rect winRect);
+        GetClientRect(WindowHandle, out Rect cliRect);
+
+        bool fxSupported = false;
+        bool fxFast = false;
+        try
+        {
+            var caps = Windows.UI.Composition.CompositionCapabilities.GetForCurrentView();
+            fxSupported = caps.AreEffectsSupported();
+            fxFast = caps.AreEffectsFast();
+        }
+        catch { }
+
+        App.PerfLog($"[FORENSIC {stage}] GWL_STYLE=0x{s:X8} (WS_THICKFRAME={hasThickFrame}, WS_CAPTION={hasCaption}), GWL_EXSTYLE=0x{ex:X8} (WS_EX_NOREDIRECTIONBITMAP={hasNoRedir}, WS_EX_LAYERED={hasLayered})");
+        App.PerfLog($"[FORENSIC {stage}] ExtendsContentIntoTitleBar={extends}, IsCustomizationSupported={customSupported}, CompositionEffectsSupported={fxSupported}, AreEffectsFast={fxFast}");
+        App.PerfLog($"[FORENSIC {stage}] DWMWA_NCRENDERING_ENABLED={ncRendering} (hr=0x{hrNc:X8}), ExtendedFrame=({extBounds.Left},{extBounds.Top},{extBounds.Right},{extBounds.Bottom}) (hr=0x{hrExt:X8}), WindowRect=({winRect.Left},{winRect.Top},{winRect.Right},{winRect.Bottom}), ClientRect=({cliRect.Left},{cliRect.Top},{cliRect.Right},{cliRect.Bottom})");
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -399,6 +517,22 @@ public sealed class WindowPlatformService : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetCursorPos(out Point lpPoint);
+    [DllImport("user32.dll", EntryPoint = "SetClassLongPtrW")]
+    private static extern nint SetClassLongPtr(nint hwnd, int nIndex, nint dwNewLong);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern nint GetWindowLongPtr(nint hwnd, int nIndex);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(nint hwnd, out Rect lpRect);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(nint hwnd, out Rect lpRect);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint hwnd, int attr, out int attrValue, int attrSize);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint hwnd, int attr, out Rect attrValue, int attrSize);
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateSolidBrush(uint color);
 }
 
 public sealed class WinUiDispatcher : IUiDispatcher

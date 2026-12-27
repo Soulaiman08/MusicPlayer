@@ -24,6 +24,7 @@ public sealed partial class WallpaperBackdrop : UserControl
     private CancellationTokenSource? _loadCancellation;
     private CanvasBitmap? _activeBitmap;
     private CanvasBitmap? _previewBitmap;
+    private CanvasRenderTarget? _blurredSurface;
     private GaussianBlurEffect? _blurEffect;
     private string? _path;
     private int _blur;
@@ -32,6 +33,7 @@ public sealed partial class WallpaperBackdrop : UserControl
     private long _cacheBytes;
     private long _cacheStamp;
     private int _preloadIndex;
+    private bool _isInteractiveResize;
 
     public double WallpaperLuminance { get; private set; } = 0.58;
     public event EventHandler? WallpaperLuminanceChanged;
@@ -45,9 +47,17 @@ public sealed partial class WallpaperBackdrop : UserControl
         Unloaded += Backdrop_Unloaded;
         SizeChanged += (_, args) =>
         {
-            if (args.NewSize.Width > 0 && args.NewSize.Height > 0)
+            if (!_isInteractiveResize && args.NewSize.Width > 0 && args.NewSize.Height > 0)
                 WallpaperCanvas.Invalidate();
         };
+    }
+
+    public void SetInteractiveResize(bool active)
+    {
+        if (_isInteractiveResize == active) return;
+        _isInteractiveResize = active;
+        if (!active && ActualWidth > 0 && ActualHeight > 0)
+            WallpaperCanvas.Invalidate();
     }
 
     public Task<CanvasBitmap> GetCachedSurfaceAsync(string path, CancellationToken token)
@@ -73,10 +83,15 @@ public sealed partial class WallpaperBackdrop : UserControl
         _loadCancellation = null;
     }
 
+    public void InvalidateWallpaper()
+    {
+        if (ActualWidth > 0 && ActualHeight > 0)
+            WallpaperCanvas.Invalidate();
+    }
+
     private void Backdrop_Loaded(object sender, RoutedEventArgs e)
     {
         SubscribeThemeServiceAndRender();
-        ScheduleWallpaperPreload();
     }
 
     private void Backdrop_Unloaded(object sender, RoutedEventArgs e)
@@ -128,7 +143,23 @@ public sealed partial class WallpaperBackdrop : UserControl
     private void ScheduleWallpaperLoad()
     {
         CancelPendingLoad();
-        if (string.IsNullOrWhiteSpace(_path)) return;
+        if (string.IsNullOrWhiteSpace(_path))
+        {
+            WallpaperFallbackImage.Source = null;
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, ScheduleWallpaperPreload);
+            return;
+        }
+        try
+        {
+            WallpaperFallbackImage.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(_path))
+            {
+                DecodePixelWidth = 1280
+            };
+        }
+        catch
+        {
+            WallpaperFallbackImage.Source = null;
+        }
         var cancellation = new CancellationTokenSource();
         _loadCancellation = cancellation;
         _ = LoadWallpaperAsync(_path, cancellation.Token);
@@ -152,6 +183,7 @@ public sealed partial class WallpaperBackdrop : UserControl
                 if (previous is not null && !ReferenceEquals(previous, bitmap)
                     && !_surfaceCache.Values.Any(entry => ReferenceEquals(entry.Bitmap, previous)))
                     previous.Dispose();
+                ScheduleWallpaperPreload();
             });
         }
         catch (OperationCanceledException) { }
@@ -204,8 +236,12 @@ public sealed partial class WallpaperBackdrop : UserControl
         return $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
     }
 
+    private bool _preloadScheduled;
+
     private void ScheduleWallpaperPreload()
     {
+        if (_preloadScheduled) return;
+        _preloadScheduled = true;
         _preloadIndex = 0;
         QueueNextWallpaperPreload();
     }
@@ -215,6 +251,11 @@ public sealed partial class WallpaperBackdrop : UserControl
         var wallpapers = _themeService?.Wallpapers;
         if (wallpapers is null || _preloadIndex >= wallpapers.Count) return;
         var path = wallpapers[_preloadIndex++].SourcePath;
+        if (string.Equals(path, _path, StringComparison.OrdinalIgnoreCase))
+        {
+            QueueNextWallpaperPreload();
+            return;
+        }
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, async () =>
         {
             try { await GetOrLoadSurfaceAsync(path, CancellationToken.None); }
@@ -225,6 +266,8 @@ public sealed partial class WallpaperBackdrop : UserControl
 
     private void UpdateBlurEffect()
     {
+        _blurredSurface?.Dispose();
+        _blurredSurface = null;
         if (_activeBitmap is null)
         {
             _blurEffect = null;
@@ -233,6 +276,12 @@ public sealed partial class WallpaperBackdrop : UserControl
 
         double radius = Math.Clamp(_blur, 0, 50);
         int boxHalfWidth = radius <= 0 ? 0 : Math.Max(1, (int)Math.Round(radius / 3d));
+        if (boxHalfWidth <= 0)
+        {
+            _blurEffect = null;
+            return;
+        }
+
         // The standard deviation of WPF's three box passes is sqrt(r * (r+1));
         // using it as Win2D BlurAmount preserves the original 0..50 strength.
         float amount = (float)Math.Sqrt(boxHalfWidth * (boxHalfWidth + 1d));
@@ -243,11 +292,35 @@ public sealed partial class WallpaperBackdrop : UserControl
         };
         _blurEffect.Source = _activeBitmap;
         _blurEffect.BlurAmount = amount;
+
+        // Pre-bake the Gaussian blur into an offscreen CanvasRenderTarget once
+        // so manual resize (WM_SIZING) only blits a single cached texture instead
+        // of re-running a full-screen blur pass on every resize tick.
+        try
+        {
+            float srcW = (float)_activeBitmap.Size.Width;
+            float srcH = (float)_activeBitmap.Size.Height;
+            float scale = Math.Min(1f, Math.Min(1920f / Math.Max(1f, srcW), 1080f / Math.Max(1f, srcH)));
+            float dstW = Math.Max(1f, MathF.Round(srcW * scale));
+            float dstH = Math.Max(1f, MathF.Round(srcH * scale));
+            var device = CanvasDevice.GetSharedDevice();
+            var target = new CanvasRenderTarget(device, dstW, dstH, _activeBitmap.Dpi);
+            using (var ds = target.CreateDrawingSession())
+            {
+                ds.DrawImage(_blurEffect, new Rect(0, 0, dstW, dstH), new Rect(0, 0, srcW, srcH));
+            }
+            _blurredSurface = target;
+        }
+        catch
+        {
+            _blurredSurface?.Dispose();
+            _blurredSurface = null;
+        }
     }
 
     private void WallpaperCanvas_Draw(CanvasControl sender, CanvasDrawEventArgs args)
     {
-        var bitmap = _activeBitmap;
+        var bitmap = _blurredSurface ?? _activeBitmap;
         if (bitmap is null || sender.ActualWidth <= 0 || sender.ActualHeight <= 0) return;
 
         double targetWidth = sender.ActualWidth;
@@ -258,7 +331,7 @@ public sealed partial class WallpaperBackdrop : UserControl
             ? new Rect((bitmap.Size.Width - bitmap.Size.Height * targetAspect) / 2d, 0, bitmap.Size.Height * targetAspect, bitmap.Size.Height)
             : new Rect(0, (bitmap.Size.Height - bitmap.Size.Width / targetAspect) / 2d, bitmap.Size.Width, bitmap.Size.Width / targetAspect);
         var destinationRect = new Rect(0, 0, targetWidth, targetHeight);
-        if (_blurEffect is { BlurAmount: > 0 })
+        if (_blurredSurface is null && !_isInteractiveResize && _blurEffect is { BlurAmount: > 0 })
             args.DrawingSession.DrawImage(_blurEffect, destinationRect, sourceRect);
         else
             args.DrawingSession.DrawImage(bitmap, destinationRect, sourceRect);

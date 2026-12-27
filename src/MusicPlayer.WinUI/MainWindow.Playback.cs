@@ -74,7 +74,7 @@ public sealed partial class MainWindow
                     PlaybackPositionText.Text = _player.PositionText;
                 }
                 PlaybackDurationText.Text = _player.DurationText;
-                NowPlayingSurface.SyncPlaybackProgress(
+                NowPlayingSurface?.SyncPlaybackProgress(
                     _player.PositionSeconds,
                     _player.DurationSeconds,
                     _player.PositionText,
@@ -97,14 +97,14 @@ public sealed partial class MainWindow
         try
         {
             PlaybackArtwork.Source = null; // never show previous track artwork while this track resolves
-            NowPlayingSurface.SetArtwork(null);
+            NowPlayingSurface?.SetArtwork(null);
             var image = await _images.GetAlbumArtAsync(track, track.FilePath, ImageQuality.Large, ImagePriority.Visible, decodePixelWidth: 320);
             if (generation != Interlocked.Read(ref _playbackArtworkGeneration)) return;
             await RunOnUiAsync(() =>
             {
                 if (generation != _playbackArtworkGeneration) return;
                 PlaybackArtwork.Source = image;
-                NowPlayingSurface.SetArtwork(image);
+                NowPlayingSurface?.SetArtwork(image);
             });
         }
         catch { }
@@ -357,16 +357,22 @@ public sealed partial class MainWindow
 
     private void Equalizer_Click(object sender, RoutedEventArgs e)
     {
+        EnsureModalOverlayHost();
         ModalOverlayHost.ShowEqualizer();
     }
 
     private void SpeedPitch_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement anchor) ModalOverlayHost.ShowSpeedPitch(anchor);
+        if (sender is FrameworkElement anchor)
+        {
+            EnsureModalOverlayHost();
+            ModalOverlayHost.ShowSpeedPitch(anchor);
+        }
     }
 
     private void SoundEffects_Click(object sender, RoutedEventArgs e)
     {
+        EnsureModalOverlayHost();
         ModalOverlayHost.ShowSoundEffects();
     }
 

@@ -14,10 +14,11 @@ public sealed partial class MainWindow
         switch (action)
         {
             case "edit":
+                EnsureModalOverlayHost();
                 ModalOverlayHost.ShowLyricsEditor(_player.CurrentTrack);
                 break;
             case "online":
-                ModalOverlayHost.Close();
+                ModalOverlayHost?.Close();
                 try
                 {
                     string search = Uri.EscapeDataString(string.IsNullOrWhiteSpace(query) ? "lyrics" : $"{query} lyrics");
@@ -26,9 +27,13 @@ public sealed partial class MainWindow
                 catch (Exception ex) { await Dialogs.ShowMessageAsync("Search lyrics", ex.Message); }
                 break;
             case "local":
-                ModalOverlayHost.Close();
+                ModalOverlayHost?.Close();
                 string? path = await Dialogs.PickFileAsync("Open lyrics", "LRC lyrics", ".lrc");
-                if (!string.IsNullOrWhiteSpace(path)) ModalOverlayHost.LoadLyricsFile(path);
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    EnsureModalOverlayHost();
+                    ModalOverlayHost?.LoadLyricsFile(path);
+                }
                 break;
         }
     }
@@ -106,7 +111,7 @@ public sealed partial class MainWindow
                     // service single-flight, so the detail page hits cache.
                     _ = _images.GetArtistImageAsync(track.Artist, ImageQuality.Large, ImagePriority.Visible, decodePixelWidth: 320);
                     _pendingFullPlayerDetailEntrance = true;
-                    NowPlayingSurface.Close();
+                    NowPlayingSurface?.Close();
                     await NavigateAsync(new NavigationState("artist_detail", Key: track.Artist));
                 }
                 break;
@@ -117,7 +122,7 @@ public sealed partial class MainWindow
                     // the detail page still loads its canonical album cover.
                     _ = _images.GetAlbumArtAsync(track, track.FilePath, ImageQuality.Large, ImagePriority.Visible, decodePixelWidth: 320);
                     _pendingFullPlayerDetailEntrance = true;
-                    NowPlayingSurface.Close();
+                    NowPlayingSurface?.Close();
                     await NavigateAsync(new NavigationState("album_detail", Key: track.Album, Label: track.Artist));
                 }
                 break;
@@ -125,14 +130,14 @@ public sealed partial class MainWindow
                 await Dialogs.ShowMessageAsync("Artwork", "Artwork editing coming soon.");
                 break;
             case "Timer":
-                NowPlayingSurface.Close();
+                NowPlayingSurface?.Close();
                 await NavigateAsync(new NavigationState("sleep_timer"));
                 break;
             case "Ringtone":
                 await Dialogs.ShowMessageAsync("Ringtone", "Ringtone cutter coming soon.");
                 break;
             case "Hide":
-                NowPlayingSurface.Close();
+                NowPlayingSurface?.Close();
                 HideTrack(track);
                 break;
             case "Delete":

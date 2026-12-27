@@ -6,7 +6,7 @@
     xmlns:navigation="using:MusicPlayer.WinUI.Navigation"
     xmlns:views="using:MusicPlayer.WinUI.Views"
     Title="NOVA">
-  <Grid x:Name="RootGrid" Background="Transparent" UseLayoutRounding="True">
+  <Grid x:Name="RootGrid" Background="#FF0B0812" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Margin="0" UseLayoutRounding="True">
     <Grid.Resources>
       <DataTemplate x:Key="ArtistCollectionTemplate" x:DataType="navigation:ArtworkNavigationItem">
         <Grid x:Name="ArtistCardRoot" HorizontalAlignment="Stretch" Margin="6,6,6,0">
@@ -286,6 +286,7 @@
       </Style>
     </Grid.Resources>
     <controls:WallpaperBackdrop x:Name="WallpaperLayer" Visibility="Visible" Opacity="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+    <Grid x:Name="AppTitleBar" Height="32" VerticalAlignment="Top" HorizontalAlignment="Stretch" Background="Transparent" Margin="0,0,138,0" IsHitTestVisible="False" Canvas.ZIndex="1"/>
     <Border x:Name="SidebarFrostedBackdropLayer" HorizontalAlignment="Left" VerticalAlignment="Stretch" Margin="10,60,0,8" Width="216" IsHitTestVisible="False"/>
     <Grid x:Name="ShellGrid" Background="Transparent">
       <Grid.RowDefinitions><RowDefinition x:Name="ShellHeaderRowDefinition" Height="Auto" MinHeight="52"/><RowDefinition Height="*"/><RowDefinition Height="108"/></Grid.RowDefinitions>
@@ -361,7 +362,7 @@
       <StackPanel x:Name="ToastHost" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,16" Spacing="8" Canvas.ZIndex="90" />
       <controls:FullScreenNowPlaying x:Name="NowPlayingSurface" Grid.Row="0" Grid.RowSpan="3" Grid.Column="0" Grid.ColumnSpan="2" Canvas.ZIndex="100" Visibility="Collapsed"/>
     </Grid>
-    <controls:DspOverlayHost x:Name="ModalOverlayHost" Width="{Binding ActualWidth, ElementName=RootGrid}" Height="{Binding ActualHeight, ElementName=RootGrid}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+    <controls:DspOverlayHost x:Name="ModalOverlayHost" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
     <Grid x:Name="TabPrewarmHost" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Opacity="0" IsHitTestVisible="False" Canvas.ZIndex="900"/>
     <Grid x:Name="StartupSplashOverlay" Background="#FF0B0812" Opacity="1" Canvas.ZIndex="1000">
       <views:NovaLoadingScreen x:Name="NovaSplash" />

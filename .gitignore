@@ -103,3 +103,6 @@ tests/MusicPlayer.Tests
 tools/WinUiD3D11Lab
 /artifacts
 src/MusicPlayer.WinUI/bin
+prototypes
+src/MusicPlayer.Flutter
+src/MusicPlayer.BackendHost

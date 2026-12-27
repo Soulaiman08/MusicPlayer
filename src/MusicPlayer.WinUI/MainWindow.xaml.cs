@@ -76,20 +76,20 @@ public sealed partial class MainWindow : Window
     private sealed record HeroSourceContext(Rect Bounds, string ItemId, string ItemKind, string SourceRouteKey);
 
     private readonly WindowPlatformService _platform;
-    private readonly WinUiSystemTrayService _tray;
-    private readonly WinUiWindowsIntegrationService _windowsIntegration;
-    private readonly ThemeService _themes;
-    private readonly NavigationService _navigation;
-    private readonly WinUiImageLoadingService _images;
-    private readonly AudioEngine _audioEngine;
-    private readonly PlaybackService _playback;
-    private readonly SettingsService _settingsService;
-    private readonly PlayerViewModel _player;
-    private readonly ShellViewModel _shell;
-    private readonly MusicScanner _scanner;
+    private WinUiSystemTrayService _tray = null!;
+    private WinUiWindowsIntegrationService _windowsIntegration = null!;
+    private ThemeService _themes = null!;
+    private NavigationService _navigation = null!;
+    private WinUiImageLoadingService _images = null!;
+    private AudioEngine _audioEngine = null!;
+    private PlaybackService _playback = null!;
+    private SettingsService _settingsService = null!;
+    private PlayerViewModel _player = null!;
+    private ShellViewModel _shell = null!;
+    private MusicScanner _scanner = null!;
     private readonly Dictionary<string, TrackTableState> _trackTables = new(StringComparer.OrdinalIgnoreCase);
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _uiDispatcher;
-    private readonly InputNonClientPointerSource _nonClientPointerSource;
+    private InputNonClientPointerSource? _nonClientPointerSource;
     private readonly CancellationTokenSource _startupCancellation = new();
     private RectInt32[] _lastCaptionRects = Array.Empty<RectInt32>();
     private RectInt32[] _lastPassthroughRects = Array.Empty<RectInt32>();
@@ -164,7 +164,7 @@ public sealed partial class MainWindow : Window
     private bool _multiSelectMode;
     private NavigationState _currentRoute = new();
     // ONE shared List/Grid layout for every track surface (Tracks,
-    // All Songs → Folders root + drills, standalone Folders/folder_detail):
+    // All Songs â†’ Folders root + drills, standalone Folders/folder_detail):
     // toggling anywhere updates everywhere; only header/chrome differs.
     private string _trackLayout = "list";
     private NavigationState? _appearanceReturnRoute;
@@ -270,32 +270,143 @@ public sealed partial class MainWindow : Window
     private bool _heroTransitionPreparedForNavigation;
     private long _heroSuppressHoverUntilTick;
 
-    public IDialogFilePicker Dialogs { get; }
+    public IDialogFilePicker Dialogs { get; private set; } = null!;
     private WinUiDialogFilePicker _winUiDialogs = null!;
+
+    private long _pendingResizeTimestamp;
+    private double _pendingResizeWidth;
+    private double _pendingResizeHeight;
+    private bool _resizeRenderHooked;
 
     public MainWindow()
     {
         App.WriteStartupTrace("MainWindow constructor entered");
         LogHero("[HERO] AppStarted");
+        long initStart = System.Diagnostics.Stopwatch.GetTimestamp();
         InitializeComponent();
-        HeroTransitionCanvas.Visibility = Visibility.Visible;
-        HeroTransitionCanvas.Opacity = 1;
-        HeroTransitionCanvas.IsHitTestVisible = false;
-        BuildTopBarGlassFade();
+        double initMs = (System.Diagnostics.Stopwatch.GetTimestamp() - initStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        App.PerfLog($"InitializeComponent() duration: {initMs:F2} ms");
+        HookStartupAndResizePerf();
         RootGrid.Loaded += RootGrid_InitialLoaded;
-        // Universal right-click: handledEventsToo on the window root catches
-        // right-taps on every track list/grid (any page/control), even if an
-        // intermediate container marks the event handled.
-        RootGrid.IsRightTapEnabled = true;
-        RootGrid.AddHandler(UIElement.RightTappedEvent, new Microsoft.UI.Xaml.Input.RightTappedEventHandler(OnGlobalTrackRightTapped), true);
-        void FitOverlayToWindow()
+
+        Title = "NOVA";
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+        SystemBackdrop = null;
+        _uiDispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
+            ?? throw new InvalidOperationException("The main window must be created on the WinUI dispatcher.");
+
+        _platform = new WindowPlatformService(this, RootGrid);
+        _platform.Initialize();
+        _platform.DumpForensicState("Post-MainWindowCtor");
+
+        Activated += OnActivated;
+        Closed += OnClosed;
+        NovaSplash.LoadingAnimationStopped += NovaLoader_LoadingAnimationStopped;
+    }
+
+    private bool _modalOverlayLoaded;
+    private bool _foldersEmptyLoaded;
+    private bool _hiddenFilesEmptyLoaded;
+    private bool _playlistsOverlayLoaded;
+
+    private void EnsureModalOverlayHost()
+    {
+        if (_modalOverlayLoaded) return;
+        _modalOverlayLoaded = true;
+        if (RootGrid.FindName("ModalOverlayHost") is null) return;
+        ModalOverlayHost.Configure(_player, _shell.Equalizer, _audioEngine, _settingsService);
+        ModalOverlayHost.MoreActionRequested += HandleMoreAction;
+        ModalOverlayHost.TrackRowActionRequested += HandleTrackRowAction;
+        ModalOverlayHost.RelatedLyricsActionRequested += HandleRelatedLyricsAction;
+        ModalOverlayHost.LyricsAppearanceChanged += (a, b, c) => NowPlayingSurface.ApplyLyricsAppearance(a, b, c);
+        ModalOverlayHost.ErrorRequested += async (title, message) => await Dialogs.ShowMessageAsync(title, message);
+        ModalOverlayHost.Closed += (_, _) => RestoreUnderlyingSidebarSelection();
+    }
+
+    private void EnsureFoldersEmptyOverlay()
+    {
+        if (_foldersEmptyLoaded) return;
+        _foldersEmptyLoaded = true;
+        if (RootGrid.FindName("FoldersEmptyOverlay") is not null)
+            AddActionPillButtonBehavior.Attach(FoldersEmptyAddFolderButton);
+    }
+
+    private void EnsureHiddenFilesEmptyOverlay()
+    {
+        if (_hiddenFilesEmptyLoaded) return;
+        _hiddenFilesEmptyLoaded = true;
+        if (RootGrid.FindName("HiddenFilesEmptyOverlay") is not null)
+            AddActionPillButtonBehavior.Attach(HiddenFilesAddFilesButton);
+    }
+
+    private void EnsurePlaylistsOverlayGrid()
+    {
+        if (_playlistsOverlayLoaded) return;
+        _playlistsOverlayLoaded = true;
+        if (RootGrid.FindName("PlaylistsOverlayGrid") is not null)
         {
-            ModalOverlayHost.Width = RootGrid.ActualWidth;
-            ModalOverlayHost.Height = RootGrid.ActualHeight;
-            ModalOverlayHost.UpdateLayout();
+            AddActionPillButtonBehavior.Attach(PlaylistsPopupNewPlaylistButton);
+            AddActionPillButtonBehavior.Attach(PlaylistsPopupCreateFirstButton);
         }
-        RootGrid.SizeChanged += (_, _) => FitOverlayToWindow();
-        RootGrid.Loaded += (_, _) => FitOverlayToWindow();
+    }
+
+    private static Task WaitForRenderFramesAsync(int frameCount, CancellationToken token)
+    {
+        if (frameCount <= 0) return Task.CompletedTask;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int remaining = frameCount;
+        EventHandler<object>? handler = null;
+        CancellationTokenRegistration reg = default;
+        handler = (_, _) =>
+        {
+            if (--remaining <= 0)
+            {
+                CompositionTarget.Rendering -= handler;
+                reg.Dispose();
+                tcs.TrySetResult(true);
+            }
+        };
+        reg = token.Register(() =>
+        {
+            CompositionTarget.Rendering -= handler;
+            tcs.TrySetCanceled(token);
+        });
+        CompositionTarget.Rendering += handler;
+        return tcs.Task;
+    }
+
+    private async Task InitializeShellServicesAsync(CancellationToken token)
+    {
+        if (_shellReady) return;
+        try
+        {
+            string appIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "NOVA.ico");
+            if (File.Exists(appIconPath))
+                AppWindow.SetIcon(appIconPath);
+            _nonClientPointerSource = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
+            _platform.MessageReceived += OnWindowMessage;
+            _platform.InteractiveResizeStarted += OnInteractiveResizeStarted;
+            _platform.InteractiveResizeCompleted += OnInteractiveResizeCompleted;
+            _platform.WindowRestored += OnWindowRestored;
+
+            RootGrid.IsRightTapEnabled = true;
+            RootGrid.AddHandler(UIElement.RightTappedEvent, new Microsoft.UI.Xaml.Input.RightTappedEventHandler(OnGlobalTrackRightTapped), true);
+            RootGrid.SizeChanged += (_, _) =>
+            {
+                if (_shellReady && _platform?.IsInteractiveResize != true) UpdateHeroOverlayClip();
+            };
+            RootGrid.Unloaded += RootGrid_TitleBarUnloaded;
+
+            HeroTransitionCanvas.Visibility = Visibility.Visible;
+            HeroTransitionCanvas.Opacity = 1;
+            HeroTransitionCanvas.IsHitTestVisible = false;
+            InitializeTitleBarAfterShellLoaded();
+
+        await Task.Run(() => SQLitePCL.Batteries_V2.Init(), token);
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+
         ContentFrame.Navigate(typeof(MusicPlayer.WinUI.Pages.ShellPage));
         NavigationSidebar.SetFrostedBackdropHost(SidebarFrostedBackdropLayer);
         NavigationSidebar.UseHostSynchronizedTransition = true;
@@ -309,13 +420,10 @@ public sealed partial class MainWindow : Window
         };
         SidebarBrandGrid.Width = 52;
         ShellContent.Home.NewPlaylistRequested += NewPlaylist_Click;
-        AddActionPillButtonBehavior.Attach(PlaylistsPopupNewPlaylistButton);
-        AddActionPillButtonBehavior.Attach(PlaylistsPopupCreateFirstButton);
-        AddActionPillButtonBehavior.Attach(FoldersEmptyAddFolderButton);
-        AddActionPillButtonBehavior.Attach(HiddenFilesAddFilesButton);
-        AddActionPillButtonBehavior.Attach(FirstRunAddFolderButton);
-        RootGrid.SizeChanged += (_, _) => UpdateHeroOverlayClip();
-        RouteContentHost.SizeChanged += (_, _) => UpdateHeroOverlayClip();
+        RouteContentHost.SizeChanged += (_, _) =>
+        {
+            if (_platform?.IsInteractiveResize != true) UpdateHeroOverlayClip();
+        };
         ShellContent.Appearance.BackRequested += Back_Click;
         ShellContent.Appearance.WallpaperRequested += Wallpaper_Click;
         ShellContent.Appearance.ChoosePictureRequested += ChoosePicture_Click;
@@ -330,7 +438,6 @@ public sealed partial class MainWindow : Window
         BottomPlayerSurface.PreviousRequested += PreviousPlayback_Click;
         BottomPlayerSurface.PlayPauseRequested += PlayPause_Click;
         BottomPlayerSurface.NextRequested += NextPlayback_Click;
-        BottomPlayerSurface.SoundEffectsRequested += SoundEffects_Click;
         BottomPlayerSurface.PlaybackModeRequested += PlaybackMode_Click;
         BottomPlayerSurface.EqualizerRequested += Equalizer_Click;
         BottomPlayerSurface.QueueRequested += QueuePlayback_Click;
@@ -351,7 +458,6 @@ public sealed partial class MainWindow : Window
         NowPlayingSurface.SoundEffectsRequested += SoundEffects_Click;
         NowPlayingSurface.SpeedPitchRequested += SpeedPitch_Click;
         NowPlayingSurface.EqualizerRequested += Equalizer_Click;
-        App.WriteStartupTrace("MainWindow XAML initialized");
         LibraryTabStrip.SelectionChanged += (_, args) =>
         {
             if (AppearancePanel.Visibility == Visibility.Visible && !ShellContent.Appearance.IsEditorVisible)
@@ -373,38 +479,29 @@ public sealed partial class MainWindow : Window
             if (tab is "folders" or "songs") next = next with { TrackLayout = _trackLayout };
             _ = NavigateAsync(next, pushHistory: false);
         };
-        Title = "NOVA";
-        ExtendsContentIntoTitleBar = true;
-        string appIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "NOVA.ico");
-        if (!File.Exists(appIconPath))
-            throw new FileNotFoundException("The WinUI application icon was not copied to the output directory.", appIconPath);
-        AppWindow.SetIcon(appIconPath);
-        _nonClientPointerSource = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
-        RootGrid.Loaded += RootGrid_TitleBarLoaded;
-        RootGrid.Unloaded += RootGrid_TitleBarUnloaded;
-        _platform = new WindowPlatformService(this, RootGrid);
-        App.WriteStartupTrace("Window platform service created");
+
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+
         _winUiDialogs = new WinUiDialogFilePicker(_platform.WindowHandle, () => RootGrid.XamlRoot);
         Dialogs = _winUiDialogs;
         _windowsIntegration = new WinUiWindowsIntegrationService(_platform.WindowHandle);
         _tray = new WinUiSystemTrayService(_platform.WindowHandle);
+
         _themes = new ThemeService();
         NavigationSidebar.SetThemeService(_themes);
         WallpaperLayer.SetThemeService(_themes);
         WallpaperLayer.WallpaperLuminanceChanged += WallpaperLuminance_Changed;
-        // Deterministic initial k from PERSISTED settings (ThemeService already
-        // loaded them synchronously): never a placeholder 0 that could survive
-        // into the first table build. Re-applied after the wallpaper finishes
-        // loading via WallpaperLuminance_Changed -> OnThemeChanged.
         Controls.AdaptiveTableSurface.Update(_themes.Settings.Dim, _themes.CurrentWallpaper is not null);
         Controls.AdaptiveTableSurface.Changed += OnAdaptiveTableSurfaceChanged;
-        App.WriteStartupTrace("Theme service created");
+
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+
         _navigation = new NavigationService();
-        App.WriteStartupTrace("Navigation service created");
         _images = new WinUiImageLoadingService(_navigation.Database);
         _scanner = new MusicScanner(_navigation.Database, NullLogger<MusicScanner>.Instance);
-        _uiDispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
-            ?? throw new InvalidOperationException("The main window must be created on the WinUI dispatcher.");
+
         _audioEngine = new AudioEngine();
         int savedRepeat = int.TryParse(_navigation.Database.GetSetting("pref_repeat", "1"), out var parsedRepeat) ? parsedRepeat : 1;
         _repeatMode = savedRepeat is 0 or 1 or 3 ? (PlayMode)savedRepeat : PlayMode.LoopAll;
@@ -414,6 +511,10 @@ public sealed partial class MainWindow : Window
         _playback = new PlaybackService(_audioEngine, _navigation.Database, NullLogger<PlaybackService>.Instance);
         _settingsService = new SettingsService(_navigation.Database);
         _settingsService.LoadAll();
+
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+
         _audioEngine.Volume = Math.Clamp(_settingsService.Volume, 0f, 1f);
         _lastNonZeroVolume = _audioEngine.Volume > 0.001f
             ? _audioEngine.Volume
@@ -423,24 +524,16 @@ public sealed partial class MainWindow : Window
             new WinUiDispatcher(), new WinUiAppTimerFactory(), Dialogs, new WinUiAppLifecycle());
         _player = _shell.Player;
         _shell.Toasts.CollectionChanged += ShellToasts_CollectionChanged;
-        NowPlayingSurface.LyricsStyleRequested += (_, _) => ModalOverlayHost.ShowLyricsStyle();
-        NowPlayingSurface.RelatedLyricsRequested += (_, _) => ModalOverlayHost.ShowRelatedLyrics(_player.CurrentTrack is { } t ? $"{t.Artist} {t.Title}" : string.Empty);
+        NowPlayingSurface.LyricsStyleRequested += (_, _) => { EnsureModalOverlayHost(); ModalOverlayHost.ShowLyricsStyle(); };
+        NowPlayingSurface.RelatedLyricsRequested += (_, _) => { EnsureModalOverlayHost(); ModalOverlayHost.ShowRelatedLyrics(_player.CurrentTrack is { } t ? $"{t.Artist} {t.Title}" : string.Empty); };
         NowPlayingSurface.VolumeMuteRequested += (_, _) => TogglePlaybackMute();
         NowPlayingSurface.MoreActionsRequested += (sender, _) =>
         {
+            EnsureModalOverlayHost();
             ModalOverlayHost.ShowMoreActions(sender as UIElement);
         };
         NowPlayingSurface.OpenStateChanged += NowPlaying_OpenStateChanged;
         NowPlayingSurface.VisibilityTransitionCompleted += NowPlaying_VisibilityTransitionCompleted;
-        ModalOverlayHost.Configure(_player, _shell.Equalizer, _audioEngine, _settingsService);
-        ModalOverlayHost.MoreActionRequested += HandleMoreAction;
-        ModalOverlayHost.TrackRowActionRequested += HandleTrackRowAction;
-        ModalOverlayHost.RelatedLyricsActionRequested += HandleRelatedLyricsAction;
-        ModalOverlayHost.LyricsAppearanceChanged += NowPlayingSurface.ApplyLyricsAppearance;
-        ModalOverlayHost.ErrorRequested += async (title, message) => await Dialogs.ShowMessageAsync(title, message);
-        // Closing any sidebar-triggered modal slides the pill back to the
-        // page that is still open underneath.
-        ModalOverlayHost.Closed += (_, _) => RestoreUnderlyingSidebarSelection();
         _playerReady = true;
         _player.Queue.CollectionChanged += PlayerQueue_CollectionChanged;
         BottomPlayerSurface.SetPlayer(_player);
@@ -465,38 +558,42 @@ public sealed partial class MainWindow : Window
         _windowsIntegration.PlayPauseRequested += _player.PlayPause;
         _windowsIntegration.NextRequested += _player.Next;
         _windowsIntegration.PreviousRequested += _player.Previous;
-        _platform.MessageReceived += OnWindowMessage;
         _shellReady = true;
-        // Maximize/restore: apply exact columns immediately and re-check once
-        // more after the final ActualWidth is known (SizeChanged can fire
-        // mid-animation with an intermediate width). Never wait for a sidebar
-        // toggle to snap the column count.
         RouteContentHost.SizeChanged += (_, _) =>
         {
+            if (_platform.IsInteractiveResize) return;
             ResizeCurrentRouteList(fromResize: true, exactColumns: true);
-            _uiDispatcher.TryEnqueue(() => ResizeCurrentRouteList(fromResize: true, exactColumns: true));
+            _uiDispatcher.TryEnqueue(() =>
+            {
+                if (!_platform.IsInteractiveResize)
+                    ResizeCurrentRouteList(fromResize: true, exactColumns: true);
+            });
         };
         PlaybackBar.SizeChanged += (_, _) => UpdatePlaybackArtworkSize();
         PlaybackBar.Loaded += (_, _) => UpdatePlaybackArtworkSize();
         ShellContent.Appearance.SetWallpaperItems(_themes.Wallpapers, _themes.Settings.Wallpaper);
-        Activated += OnActivated;
-        Closed += OnClosed;
-        App.WriteStartupTrace("Initializing window platform service");
-        _platform.Initialize();
-        App.WriteStartupTrace("Window platform service initialized");
         UpdateWindowStatus();
-        ApplyCaptionColors();
-        App.WriteStartupTrace("Initial route load will start after shell Loaded");
-        // NOVA loader: the ring spins from the moment the splash is laid out.
-        // LoadingAnimationStopped is the single gate for revealing the shell:
-        // the overlay hides only after the ring's deceleration fully settles,
-        // so a fast startup (nothing to scan) still ends with the same clean
-        // 1.5s deceleration instead of an instant cut.
-        NovaSplash.LoadingAnimationStopped += NovaLoader_LoadingAnimationStopped;
+        _uiDispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, BuildTopBarGlassFade);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            App.PerfLog($"InitializeShellServicesAsync CRASH: {ex}");
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                File.AppendAllText(Path.Combine(desktop, "nova_crash.log"), $"{DateTimeOffset.Now:O} [InitializeShellServicesAsync]{Environment.NewLine}{ex}{Environment.NewLine}{Environment.NewLine}");
+            }
+            catch { }
+            throw;
+        }
     }
+
+    private bool _topBarGlassFadeBuilt;
 
     private void BuildTopBarGlassFade()
     {
+        if (_topBarGlassFadeBuilt) return;
+        _topBarGlassFadeBuilt = true;
         // WPF's absolute 130-DIP OpacityMask is represented as native WinUI strips:
         // each strip scales the exact vertical WPF tint layers by this x-position's mask alpha.
         const int fadeWidth = 130;
@@ -559,8 +656,50 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal void DumpForensicAfterActivate() => _platform.DumpForensicState("Post-Activate");
+
+    private void HookStartupAndResizePerf()
+    {
+        int startupTicks = 0;
+        EventHandler<object>? startupTickHandler = null;
+        startupTickHandler = (_, _) =>
+        {
+            startupTicks++;
+            App.PerfLog($"CompositionTarget.Rendering startup tick #{startupTicks}");
+            if (startupTicks >= 2)
+                CompositionTarget.Rendering -= startupTickHandler;
+        };
+        CompositionTarget.Rendering += startupTickHandler;
+
+        SizeChanged += (_, args) =>
+        {
+            _pendingResizeTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            _pendingResizeWidth = args.Size.Width;
+            _pendingResizeHeight = args.Size.Height;
+            App.PerfLog($"Window.SizeChanged: {_pendingResizeWidth:F0}x{_pendingResizeHeight:F0}");
+            if (!_resizeRenderHooked)
+            {
+                _resizeRenderHooked = true;
+                CompositionTarget.Rendering += OnResizeNextRenderFrame;
+            }
+        };
+    }
+
+    private void OnResizeNextRenderFrame(object? sender, object e)
+    {
+        CompositionTarget.Rendering -= OnResizeNextRenderFrame;
+        _resizeRenderHooked = false;
+        if (_pendingResizeTimestamp != 0)
+        {
+            double gapMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _pendingResizeTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            App.PerfLog($"Next CompositionTarget.Rendering after SizeChanged ({_pendingResizeWidth:F0}x{_pendingResizeHeight:F0}): gap = {gapMs:F2} ms");
+            _pendingResizeTimestamp = 0;
+        }
+    }
+
     private void RootGrid_InitialLoaded(object sender, RoutedEventArgs e)
     {
+        App.PerfLog("First RootGrid.Loaded");
         if (_initialRouteLoadStarted) return;
         _initialRouteLoadStarted = true;
         _ = RunStartupInitializationAsync();
@@ -569,17 +708,24 @@ public sealed partial class MainWindow : Window
     private async Task RunStartupInitializationAsync()
     {
         CancellationToken token = _startupCancellation.Token;
-        _scanner.ProgressChanged += StartupScan_ProgressChanged;
         try
         {
+            // Wait for 2 rendered frames + brief DComp commit yield BEFORE showing
+            // the window, and start PlayIntroAsync + InitializeShellServicesAsync
+            // only AFTER ShowAfterFirstFrame() executes so the user sees the
+            // loading animation from frame 0 with no premature timer race.
+            await WaitForRenderFramesAsync(2, token);
+            await Task.Delay(50, token);
+            token.ThrowIfCancellationRequested();
+
+            _platform.ShowAfterFirstFrame();
+            App.PerfLog("ShowAfterFirstFrame() called after 2 rendered frames");
+
+            Task introTask = NovaSplash.PlayIntroAsync(token, playEqIntro: false);
+            await InitializeShellServicesAsync(token);
+            _scanner.ProgressChanged += StartupScan_ProgressChanged;
+
             App.WriteStartupTrace("Startup: checking first-run state");
-            // First launch only (no saved music folders and the persisted
-            // first-run flag still set - deleting %LOCALAPPDATA%\NOVA resets
-            // both): park startup on the welcome overlay, which sits above
-            // the splash. Adding a folder registers it via the existing
-            // managed-folder service; startup then proceeds into the normal
-            // NovaLoadingScreen verification/scan below. Skipping clears the
-            // flag so returning users never see the welcome again.
             bool firstRun = _settingsService.IsFirstRun
                 && await Task.Run(() => _navigation.Database.GetManagedFolders().Count == 0, token);
             await RunOnUiAsync(() =>
@@ -587,7 +733,7 @@ public sealed partial class MainWindow : Window
                 StartupSplashOverlay.Visibility = Visibility.Visible;
                 StartupSplashOverlay.Opacity = 1;
             });
-            await NovaSplash.PlayIntroAsync(token);
+            await introTask;
             token.ThrowIfCancellationRequested();
 
             App.WriteStartupTrace($"Startup: firstRun={firstRun}");
@@ -595,23 +741,31 @@ public sealed partial class MainWindow : Window
             {
                 await RunOnUiAsync(() =>
                 {
+                    RootGrid.FindName("FirstRunOverlay");
+                    AddActionPillButtonBehavior.Attach(FirstRunAddFolderButton);
                     _firstRunStep = 0;
                     UpdateFirstRunStepVisuals(animate: false);
                     FirstRunOverlay.Opacity = 1;
                     FirstRunOverlay.IsHitTestVisible = false;
-                    ElementCompositionPreview.GetElementVisual(FirstRunOverlay).Opacity = 0.0f;
+                    ElementCompositionPreview.SetIsTranslationEnabled(FirstRunOverlay, true);
+                    var overlayVisual = ElementCompositionPreview.GetElementVisual(FirstRunOverlay);
+                    overlayVisual.Opacity = 0.0f;
+                    overlayVisual.Properties.InsertVector3("Translation", new Vector3(0.0f, 14.0f, 0.0f));
                     FirstRunOverlay.Visibility = Visibility.Visible;
                     FirstRunOverlay.UpdateLayout();
                 });
                 // Yield one frame so FirstRunLogoPlaceholder has real layout bounds
                 await Task.Delay(32, token);
-                await NovaSplash.FlyLogoToTargetAsync(FirstRunLogoPlaceholder, token);
+                Task flyTask = NovaSplash.FlyLogoToTargetAsync(FirstRunLogoPlaceholder, token);
+                // Overlap onboarding UI entrance (~60% into the 0.62s flight)
+                await Task.Delay(350, token);
                 await RunOnUiAsync(() =>
                 {
                     FirstRunOverlay.IsHitTestVisible = true;
-                    FadeElementOpacity(FirstRunOverlay, 0.0f, 1.0f, 0.25);
+                    RevealFirstRunOverlay();
                     App.WriteStartupTrace("Startup: OnboardingVisible=true, waiting for user");
                 });
+                await flyTask;
                 await _firstRunCompleted.Task;
                 token.ThrowIfCancellationRequested();
                 await NovaSplash.FlyLogoBackAsync(token);
@@ -656,6 +810,7 @@ public sealed partial class MainWindow : Window
             {
                 await RunOnUiAsync(() =>
                 {
+                    NovaSplash.SetEqWaveActive(true);
                     SetStartupStatus(startupDelta.FirstEmptyLibraryInitialization
                         ? "Scanning folders..."
                         : "Updating changed music files...");
@@ -730,7 +885,15 @@ public sealed partial class MainWindow : Window
                         int total = tracksToIndex.Count;
                         _uiDispatcher.TryEnqueue(() => SetStartupStatus($"Extracting metadata... {snapshot} / {total}"));
                     }).ConfigureAwait(false));
-                await RunOnUiAsync(() => SetStartupStatus("Preparing your music..."));
+                await RunOnUiAsync(() =>
+                {
+                    NovaSplash.SetEqWaveActive(false);
+                    SetStartupStatus("Preparing your music...");
+                });
+            }
+            else
+            {
+                await RunOnUiAsync(() => NovaSplash.SetEqWaveActive(false));
             }
 
             token.ThrowIfCancellationRequested();
@@ -761,6 +924,13 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             App.WriteStartupTrace($"WinUI startup initialization failed: {ex}");
+            App.PerfLog($"RunStartupInitializationAsync CRASH: {ex}");
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                File.AppendAllText(Path.Combine(desktop, "nova_crash.log"), $"{DateTimeOffset.Now:O} [RunStartupInitializationAsync]{Environment.NewLine}{ex}{Environment.NewLine}{Environment.NewLine}");
+            }
+            catch { }
             // Error path: keep the existing error handling - surface the
             // failure text on the splash, then stop the ring and reveal the
             // shell. Never pretend loading succeeded by hiding the error.
@@ -775,7 +945,8 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            _scanner.ProgressChanged -= StartupScan_ProgressChanged;
+            if (_scanner is not null)
+                _scanner.ProgressChanged -= StartupScan_ProgressChanged;
         }
     }
 
@@ -1077,16 +1248,27 @@ public sealed partial class MainWindow : Window
     private bool _firstRunFolderPickInProgress;
     private int _firstRunStep;
 
-    private static void FadeElementOpacity(UIElement element, float from, float to, double seconds)
+    private void RevealFirstRunOverlay()
     {
-        var visual = ElementCompositionPreview.GetElementVisual(element);
+        ElementCompositionPreview.SetIsTranslationEnabled(FirstRunOverlay, true);
+        var visual = ElementCompositionPreview.GetElementVisual(FirstRunOverlay);
         var compositor = visual.Compositor;
-        var anim = compositor.CreateScalarKeyFrameAnimation();
-        anim.Duration = TimeSpan.FromSeconds(seconds);
-        anim.InsertKeyFrame(0.0f, from);
-        anim.InsertKeyFrame(1.0f, to, compositor.CreateCubicBezierEasingFunction(
-            new Vector2(0.4f, 0.0f), new Vector2(0.2f, 1.0f)));
-        visual.StartAnimation("Opacity", anim);
+        var ease = compositor.CreateCubicBezierEasingFunction(
+            new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+        var duration = TimeSpan.FromSeconds(0.38);
+
+        var opAnim = compositor.CreateScalarKeyFrameAnimation();
+        opAnim.Duration = duration;
+        opAnim.InsertKeyFrame(0.0f, 0.0f);
+        opAnim.InsertKeyFrame(1.0f, 1.0f, ease);
+
+        var transAnim = compositor.CreateVector3KeyFrameAnimation();
+        transAnim.Duration = duration;
+        transAnim.InsertKeyFrame(0.0f, new Vector3(0.0f, 14.0f, 0.0f));
+        transAnim.InsertKeyFrame(1.0f, Vector3.Zero, ease);
+
+        visual.StartAnimation("Opacity", opAnim);
+        visual.StartAnimation("Translation", transAnim);
     }
 
     private void FirstRunBack_Click(object sender, RoutedEventArgs e)
@@ -1156,6 +1338,7 @@ public sealed partial class MainWindow : Window
         {
             StartupSplashOverlay.Opacity = 0;
             StartupSplashOverlay.Visibility = Visibility.Collapsed;
+            RootGrid.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 19, 22, 28));
             return Task.CompletedTask;
         }
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1171,6 +1354,7 @@ public sealed partial class MainWindow : Window
         storyboard.Completed += (_, _) =>
         {
             StartupSplashOverlay.Visibility = Visibility.Collapsed;
+            RootGrid.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 19, 22, 28));
             completion.TrySetResult(true);
         };
         storyboard.Begin();
@@ -1238,16 +1422,17 @@ public sealed partial class MainWindow : Window
         var animation = new DoubleAnimation
         {
             To = 0,
-            Duration = TimeSpan.FromMilliseconds(350)
+            Duration = TimeSpan.FromMilliseconds(220)
         };
         Storyboard.SetTarget(animation, FirstRunOverlay);
         Storyboard.SetTargetProperty(animation, "Opacity");
         storyboard.Children.Add(animation);
+        // Release startup gate immediately so FlyLogoBackAsync runs concurrently with the 0.22s fade
+        _firstRunCompleted.TrySetResult(true);
         storyboard.Completed += (_, _) =>
         {
             FirstRunOverlay.Visibility = Visibility.Collapsed;
             FirstRunOverlay.Opacity = 1;
-            _firstRunCompleted.TrySetResult(true);
             completion.TrySetResult(true);
         };
         storyboard.Begin();
@@ -1425,7 +1610,7 @@ public sealed partial class MainWindow : Window
         {
             // Always run the FLIP (single or rapid toggle): StartTrackGridFlip
             // first stops any conflicting previous animation cleanly (without
-            // an extra UpdateLayout) and then inverts FIRST → LAST for the
+            // an extra UpdateLayout) and then inverts FIRST â†’ LAST for the
             // latest target layout.
             StartTrackGridFlip(transitionList, startCapsuleWidth + railClearanceOffset, targetRailWidth, exactColumns: true);
         }
@@ -1648,7 +1833,7 @@ public sealed partial class MainWindow : Window
         var metrics = _collectionGridLayouts.GetValue(list, _ => new CollectionGridLayoutMetrics());
         // Drawer toggles are discrete 164px jumps: compute exact raw columns
         // (previousColumns: 0 disables hysteresis). Feeding back LastColumns
-        // latched the previous count at wide widths — the flip itself writes
+        // latched the previous count at wide widths â€” the flip itself writes
         // LastColumns, so every later toggle kept re-deciding against its own
         // output and columns never changed again in maximized windows.
         // Window-resize flips keep hysteresis (anti-flap during drags).
@@ -1871,17 +2056,21 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowMessage(uint message, nint wParam, nint lParam)
     {
+        if (!_shellReady) return;
         _tray.HandlesMessage(message, lParam);
         _windowsIntegration.HandleWindowMessage(message, wParam);
     }
 
-    private void UpdateWindowStatus() => WindowStatusText.Text = $"{_platform.CurrentDpi} DPI · {_platform.Bounds.Width} × {_platform.Bounds.Height} px · minimum 1116 × 650 DIP";
+    private void UpdateWindowStatus()
+    {
+        if (!_shellReady || ContentFrame.Content is not Pages.ShellPage) return;
+        WindowStatusText.Text = $"{_platform.CurrentDpi} DPI Â· {_platform.Bounds.Width} Ã— {_platform.Bounds.Height} px Â· minimum 1116 Ã— 650 DIP";
+    }
 
     private void OnThemeChanged(object? sender, EventArgs e)
     {
-        ApplyCaptionColors();
         BottomPlayerSurface.UpdateAdaptiveSliderContrast(_themes.Settings.Dim / 255d, _themes.Settings.Blur, WallpaperLayer.WallpaperLuminance);
-        NowPlayingSurface.UpdateAdaptiveSliderContrast(_themes.Settings.Dim / 255d, _themes.Settings.Blur);
+        NowPlayingSurface?.UpdateAdaptiveSliderContrast(_themes.Settings.Dim / 255d, _themes.Settings.Blur);
         ShellContent.Appearance.UpdateAdaptiveSliderContrast(_themes.Settings.Dim / 255d, _themes.Settings.Blur, WallpaperLayer.WallpaperLuminance);
 
         // Update adaptive table surface. "Wallpaper theme" = a wallpaper is
@@ -1914,17 +2103,30 @@ public sealed partial class MainWindow : Window
         ShellContent.Appearance.SetSelectedWallpaper(_themes.Settings.Wallpaper);
     }
 
-    private void ApplyCaptionColors()
+    private void OnInteractiveResizeStarted()
     {
-        var titleBar = AppWindow.TitleBar;
-        titleBar.BackgroundColor = Windows.UI.Color.FromArgb(0, 0, 0, 0);
-        titleBar.InactiveBackgroundColor = Windows.UI.Color.FromArgb(0, 0, 0, 0);
-        titleBar.ButtonBackgroundColor = Windows.UI.Color.FromArgb(0, 0, 0, 0);
-        titleBar.ButtonInactiveBackgroundColor = Windows.UI.Color.FromArgb(0, 0, 0, 0);
-        titleBar.ButtonForegroundColor = Microsoft.UI.Colors.White;
-        titleBar.ButtonInactiveForegroundColor = Microsoft.UI.Colors.White;
-        titleBar.ButtonHoverBackgroundColor = Windows.UI.Color.FromArgb(38, 255, 255, 255);
-        titleBar.ButtonPressedBackgroundColor = Windows.UI.Color.FromArgb(61, 255, 255, 255);
+        WallpaperLayer.SetInteractiveResize(true);
+        NavigationSidebar.SetInteractiveResize(true);
+    }
+
+    private void OnInteractiveResizeCompleted()
+    {
+        WallpaperLayer.SetInteractiveResize(false);
+        NavigationSidebar.SetInteractiveResize(false);
+        if (!_shellReady) return;
+        SynchronizeSidebarOverlayBounds();
+        ResizeCurrentRouteList(fromResize: true, exactColumns: true);
+        UpdateHeroOverlayClip();
+        UpdateNativeTitleBarRegions(_fullPlayerCaptionActive, force: true);
+    }
+
+    private void OnWindowRestored()
+    {
+        WallpaperLayer.InvalidateWallpaper();
+        if (!_shellReady) return;
+        UpdateHeroOverlayClip();
+        UpdateNativeTitleBarRegions(_fullPlayerCaptionActive, force: true);
+        ResizeCurrentRouteList(fromResize: true, exactColumns: true);
     }
 
     private static Windows.UI.Color ParseColor(string hex)
@@ -1985,7 +2187,7 @@ public sealed partial class MainWindow : Window
         if (sender is Button { Tag: string id } && WallpaperCatalog.All.FirstOrDefault(x => x.Id == id) is { } entry)
         {
             // Selection guard: clicking the already-active wallpaper (with
-            // unchanged blur/dim) is a no-op — no duplicate toast.
+            // unchanged blur/dim) is a no-op â€” no duplicate toast.
             if (string.Equals(entry.Id, _savedWallpaper, StringComparison.OrdinalIgnoreCase)
                 && _editingBlur == _savedBlur && _editingDim == _savedDim)
                 return;
@@ -2114,6 +2316,7 @@ public sealed partial class MainWindow : Window
             // the underlying route (or, with Themes open, to the stale
             // pre-Themes route such as Folders) before the modal even showed.
             NavigationSidebar.SetSelectedTarget(target, animate: true);
+            EnsureModalOverlayHost();
             if (target == "equalizer") ModalOverlayHost.ShowEqualizer();
             else ModalOverlayHost.ShowSoundEffects();
             return;
@@ -2199,7 +2402,7 @@ public sealed partial class MainWindow : Window
     private void SynchronizeShellChrome(NavigationState state)
     {
         bool isHome = state.Page == "home" && AppearancePanel.Visibility != Visibility.Visible;
-        bool hideHeader = isHome || NowPlayingSurface.IsOpen;
+        bool hideHeader = isHome || (NowPlayingSurface?.IsOpen == true);
         SetTopBarVisibility(!hideHeader);
         TopBarHost.Margin = new Thickness(0);
         ShellHeaderRowDefinition.Height = GridLength.Auto;
@@ -2218,10 +2421,26 @@ public sealed partial class MainWindow : Window
         bool foldersEmpty = foldersSurface
             && _navigation.Database.GetManagedFolders().Count == 0
             && string.IsNullOrWhiteSpace(_routeSearch.GetValueOrDefault(RouteKey(state)));
-        FoldersEmptyOverlay.Visibility = foldersEmpty ? Visibility.Visible : Visibility.Collapsed;
+        if (foldersEmpty)
+        {
+            EnsureFoldersEmptyOverlay();
+            FoldersEmptyOverlay.Visibility = Visibility.Visible;
+        }
+        else if (FoldersEmptyOverlay is not null)
+        {
+            FoldersEmptyOverlay.Visibility = Visibility.Collapsed;
+        }
         bool hiddenEmpty = state.Page == "hidden_files"
             && _navigation.Database.GetHiddenTracks().Count == 0;
-        HiddenFilesEmptyOverlay.Visibility = hiddenEmpty ? Visibility.Visible : Visibility.Collapsed;
+        if (hiddenEmpty)
+        {
+            EnsureHiddenFilesEmptyOverlay();
+            HiddenFilesEmptyOverlay.Visibility = Visibility.Visible;
+        }
+        else if (HiddenFilesEmptyOverlay is not null)
+        {
+            HiddenFilesEmptyOverlay.Visibility = Visibility.Collapsed;
+        }
 
         string title = state.Page switch
         {
@@ -2230,9 +2449,9 @@ public sealed partial class MainWindow : Window
             "folders" => "Folders",
             "playlists" => "Playlists",
             "playlist_detail" => state.Label ?? "Playlist",
-            "artist_detail" => $"Artists › {state.Key ?? "Artist"}",
-            "album_detail" => $"Albums › {state.Key ?? "Album"}",
-            "genre_detail" => $"Genres › {state.Key ?? "Genre"}",
+            "artist_detail" => $"Artists â€º {state.Key ?? "Artist"}",
+            "album_detail" => $"Albums â€º {state.Key ?? "Album"}",
+            "genre_detail" => $"Genres â€º {state.Key ?? "Genre"}",
             "folder_detail" => state.Label ?? "Folder",
             "favorites" => "Favorites",
             "recent" => "Recent Play",
@@ -2475,7 +2694,7 @@ public sealed partial class MainWindow : Window
             var refresh = new MenuFlyoutItem { Text = "Refresh media", Icon = MenuIcon("\uE72C"), Padding = new Thickness(12, 8, 12, 8), Style = (Style)Application.Current.Resources["AlignedMenuFlyoutItemStyle"] };
             refresh.Click += async (_, _) => await RefreshMediaAsync();
             menu.Items.Add(refresh);
-            // Anchor under the ⋮ button, right-aligned (attached Flyout placement
+            // Anchor under the â‹® button, right-aligned (attached Flyout placement
             // defaults to Bottom and opens shifted left). The closed-timestamp
             // guard stops a light-dismiss click from immediately reopening it.
             var menuOpen = false;
@@ -2658,7 +2877,7 @@ public sealed partial class MainWindow : Window
         };
         var searchButton = new Button { Width = 36, Height = 36, Padding = new Thickness(0), Content = CreateWpfPathIcon("M10.5,3 C6.36,3 3,6.36 3,10.5 C3,14.64 6.36,18 10.5,18 C12.28,18 13.91,17.38 15.2,16.34 L19.43,20.57 C19.82,20.96 20.45,20.96 20.84,20.57 C21.23,20.18 21.23,19.55 20.84,19.16 L16.61,14.93 C17.48,13.68 18,12.16 18,10.5 C18,6.36 14.64,3 10.5,3 Z M5,10.5 C5,7.46 7.46,5 10.5,5 C13.54,5 16,7.46 16,10.5 C16,13.54 13.54,16 10.5,16 C7.46,16 5,13.54 5,10.5 Z", 15, GetBrush("APK.ToolbarForeground")!), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0), Style = (Style)Application.Current.Resources["WpfIconButtonStyle"] };
         ToolTipService.SetToolTip(searchButton, "Search");
-        var search = new TextBox { Width = 180, Height = 32, PlaceholderText = $"Search {searchTarget}…", Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+        var search = new TextBox { Width = 180, Height = 32, PlaceholderText = $"Search {searchTarget}â€¦", Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
         string key = RouteKey(state);
         if (_routeSearch.TryGetValue(key, out var query)) search.Text = query;
         _topBarSearchHandler = (_, _) => _routeSearchApply.GetValueOrDefault(key)?.Invoke(search.Text);
@@ -2720,7 +2939,7 @@ public sealed partial class MainWindow : Window
             string effective = LibrarySortHelper.EffectiveSortCriterion(_librarySortOrder, collection);
             string label = LibrarySortHelper.SortCriterionDisplayName(effective);
             bool descending = LibrarySortHelper.ResolveDirection(_librarySortDirections, effective);
-            header.Text = $"Sort by · {label} {(descending ? "▼" : "▲")}";
+            header.Text = $"Sort by Â· {label} {(descending ? "â–¼" : "â–²")}";
             foreach (var pair in criterionItems)
             {
                 pair.Value.Icon = new FontIcon
@@ -3488,7 +3707,7 @@ public sealed partial class MainWindow : Window
                 while (IsFolderRoute(target) && _navigationHistory.Count > 0)
                     target = _navigationHistory.Pop();
                 if (IsFolderRoute(target))
-                    target = new NavigationState(); // history exhausted inside folders → Home
+                    target = new NavigationState(); // history exhausted inside folders â†’ Home
             }
 
             bool nestedDetailReturn = _currentRoute.Page is "album_detail" or "artist_detail"
@@ -3636,7 +3855,7 @@ public sealed partial class MainWindow : Window
     /// page-history entry per subfolder: the header back button is page back
     /// (returns to the previous distinct page), while the breadcrumb up-arrow
     /// is the only folder-level step-up.</summary>
-    /// <summary>Folder drill-down kept INSIDE the All Songs → Folders tab:
+    /// <summary>Folder drill-down kept INSIDE the All Songs â†’ Folders tab:
     /// the library route carries the folder path in Key, so the sidebar stays
     /// on All Songs and the header/tab strip never switch to the standalone
     /// Folders page.</summary>
@@ -3645,7 +3864,7 @@ public sealed partial class MainWindow : Window
         && string.Equals(state.Tab, "folders", StringComparison.OrdinalIgnoreCase)
         && !string.IsNullOrEmpty(state.Key);
 
-    /// <summary>Root↔drill transitions inside All Songs → Folders keep the
+    /// <summary>Rootâ†”drill transitions inside All Songs â†’ Folders keep the
     /// exact same header, tab strip and toolbar, so the shell-chrome sync
     /// (which rebuilds the toolbar and re-queries folder counts, twice per
     /// navigation) is skipped: only the content host below swaps. The
@@ -3727,7 +3946,7 @@ public sealed partial class MainWindow : Window
             string.Equals(previousRoute.Page, state.Page, StringComparison.OrdinalIgnoreCase)
             && string.Equals(previousRoute.Tab, state.Tab, StringComparison.OrdinalIgnoreCase)
             && (state.Page == "library" || state.Page is "folders" or "folder_detail");
-        // Folder-surface transitions (in-tab drill, and folders ↔
+        // Folder-surface transitions (in-tab drill, and folders â†”
         // folder_detail on the standalone page) never show the loading
         // placeholder or replay the entrance fade: on a first-time
         // _routeViews miss the previous view stays mounted until the new
@@ -4377,7 +4596,7 @@ public sealed partial class MainWindow : Window
         // Playlist Details has ONE owner of entrance motion (the morph hero
         // flight + panel-in on forward enter, PlayPlaylistDetailSwitchEntrance
         // on detail->detail switch). The generic track-list scale/fade must
-        // never run alongside them — that competing animation (plus its
+        // never run alongside them â€” that competing animation (plus its
         // overlap on switch, via the independent else-if below) was the
         // enter/back jitter. The list itself is still collected above for
         // artwork refresh; only its entrance animation is suppressed here.
@@ -4468,6 +4687,7 @@ public sealed partial class MainWindow : Window
         if (_heroIsReverse && string.Equals(_heroItemKind, "playlist", StringComparison.OrdinalIgnoreCase) && _heroOpenedFromPopup)
         {
             // Reopen the popup first so its cards exist for return resolution.
+            EnsurePlaylistsOverlayGrid();
             PlaylistsOverlayGrid.Visibility = Visibility.Visible;
             PlaylistsOverlayGrid.UpdateLayout();
             PlaylistsPopupHost.UpdateLayout();
@@ -4480,7 +4700,7 @@ public sealed partial class MainWindow : Window
         var visual = ElementCompositionPreview.GetElementVisual(transitionTarget);
         visual.StopAnimation("Translation");
         visual.StopAnimation("Opacity");
-        var initialTranslation = new Vector3(tabTransitionDirection * 24, 0, 0); // ±24px horizontal slide
+        var initialTranslation = new Vector3(tabTransitionDirection * 24, 0, 0); // Â±24px horizontal slide
         visual.Properties.InsertVector3("Translation", initialTranslation);
         visual.Opacity = 0.25f; // subtle cross-fade; no blank/black flash
         _activeTabTransitionTarget = transitionTarget;
@@ -4500,7 +4720,7 @@ public sealed partial class MainWindow : Window
         visual.StartAnimation("Opacity", opacity);
     }
 
-    /// <summary>Track list pages (All Songs › Tracks and the four track pages)
+    /// <summary>Track list pages (All Songs â€º Tracks and the four track pages)
     /// rendered as a card grid instead of the row table.</summary>
     private static bool IsTrackGrid(NavigationState state) =>
         ((state.Page == "library" && (state.Tab == "songs" || state.Tab == "folders"))
@@ -5329,6 +5549,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowPlaylistsPopupAsync()
     {
+        EnsurePlaylistsOverlayGrid();
         PlaylistsOverlayGrid.Visibility = Visibility.Visible;
         if (!_playlistsPopupBuilt)
         {
@@ -5595,7 +5816,7 @@ public sealed partial class MainWindow : Window
         manual.Children.Add(new TextBlock { Text = "Manual input", Foreground = GetBrush("PrimaryTextBrush"), FontSize = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(22, 0, 12, 0) });
         var minutesInput = new TextBox { Width = 48, MinWidth = 0, Height = 28, MinHeight = 0, MaxLength = 3, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Transparent), BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Transparent), Foreground = GetBrush("PrimaryTextBrush"), BorderThickness = new Thickness(0, 0, 0, 1.5), CornerRadius = new CornerRadius(0), FontSize = 14, Padding = new Thickness(0, 0, 0, 2), Margin = new Thickness(0), HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Center, Text = _shell.Settings.SleepTimerManualMinutes.ToString() };
         // Single underline only: the TextBox's own bottom border (driven by
-        // the TextControl border resources below) is the one visible line —
+        // the TextControl border resources below) is the one visible line â€”
         // no wrapper Border, no double blue/black lines, no rounded chrome.
         minutesInput.Resources["TextControlBackground"] = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Transparent);
         minutesInput.Resources["TextControlBackgroundPointerOver"] = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Transparent);
@@ -5765,7 +5986,7 @@ public sealed partial class MainWindow : Window
     // card as a single unit, never just its inner content (which left an
     // empty shell behind). Exit (strictly sequential): Phase 1 the solid
     // card slides/fades right (+48, 150ms EaseIn, slot height untouched);
-    // Phase 2 only if a toast sits above — the empty slot height collapses
+    // Phase 2 only if a toast sits above â€” the empty slot height collapses
     // (200ms EaseOut, dependent animation) so toasts above glide down; the
     // VM removes the item only from the final exit Storyboard.Completed.
     private sealed class ToastPillState
@@ -6041,7 +6262,7 @@ public sealed partial class MainWindow : Window
         state.ActionButton.Visibility = item.IsSleepTimer || item.HasAction ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // Strictly sequential exit (never parallel — parallel made the toast
+    // Strictly sequential exit (never parallel â€” parallel made the toast
     // look like it shrinks/drops instead of sliding out):
     //   Phase 1: the ENTIRE solid card (pill Border) slides/fades right
     //            (+48, 150ms EaseIn) as one unit, slot Height unchanged.
@@ -6052,7 +6273,7 @@ public sealed partial class MainWindow : Window
     //            Phase 2 and complete right after Phase 1.
     // The item leaves the collection only from the final Completed callback
     // (CompleteDismissToast, exactly-once + UI-thread dispatched).
-    // NOTE: Margin is a Thickness, not a double — never animate Margin.*; it
+    // NOTE: Margin is a Thickness, not a double â€” never animate Margin.*; it
     // is reset plainly after the collapse completes instead.
     private void BeginToastExit(ToastPillState state)
     {
@@ -6230,7 +6451,7 @@ public sealed partial class MainWindow : Window
         _ = NavigateAsync(new NavigationState("folder_detail", Key: path, Label: label, TrackLayout: _trackLayout), pushHistory: true);
     }
 
-    /// <summary>Explorer breadcrumb: Folder Back + Added Folders › … › current folder + Eye toggle.</summary>
+    /// <summary>Explorer breadcrumb: Folder Back + Added Folders â€º â€¦ â€º current folder + Eye toggle.</summary>
     private Grid BuildFolderBreadcrumb(NavigationState state)
     {
         var row = new Grid
@@ -6274,7 +6495,7 @@ public sealed partial class MainWindow : Window
         {
             if (foldersTabDrill)
             {
-                // Stay inside All Songs → Folders while stepping up.
+                // Stay inside All Songs â†’ Folders while stepping up.
                 if (crumbTargets.Count >= 2 && crumbTargets[^2] is { Length: > 0 } drillParent)
                     _ = NavigateAsync(new NavigationState("library", "folders", Key: drillParent, TrackLayout: state.TrackLayout), pushHistory: false);
                 else
@@ -6291,7 +6512,7 @@ public sealed partial class MainWindow : Window
 
         void AddChevron()
         {
-            // Crisp vector chevron (the › text glyph sat low and tiny).
+            // Crisp vector chevron (the â€º text glyph sat low and tiny).
             var chevronFigure = new Microsoft.UI.Xaml.Media.PathFigure
             {
                 StartPoint = new Windows.Foundation.Point(0, 0),
@@ -6371,7 +6592,7 @@ public sealed partial class MainWindow : Window
             {
                 if (foldersTabDrill)
                 {
-                    // Stay inside All Songs → Folders: crumbs only re-key the
+                    // Stay inside All Songs â†’ Folders: crumbs only re-key the
                     // library route, never leave for the standalone page.
                     _ = target is null
                         ? NavigateAsync(new NavigationState("library", "folders", TrackLayout: state.TrackLayout), pushHistory: false)
@@ -6417,7 +6638,7 @@ public sealed partial class MainWindow : Window
         row.Children.Add(bar);
 
         bool showHidden = _navigation.IncludeHiddenInFolders;
-        // Vector eye / eye-off (no font glyph dependency — ED1A does not exist
+        // Vector eye / eye-off (no font glyph dependency â€” ED1A does not exist
         // in Segoe MDL2 Assets and rendered as a missing-glyph box): an almond
         // outline + pupil, with a diagonal slash in the eye-off state.
         var eyeBrush = showHidden
@@ -6581,7 +6802,7 @@ public sealed partial class MainWindow : Window
         if (state.Page == "artist_detail" && !buildArtistSubpage)
             return BuildArtistDetailPage(state, data);
         // One shared folder explorer: the standalone folder detail page and
-        // the All Songs → Folders in-tab drill render through the exact same
+        // the All Songs â†’ Folders in-tab drill render through the exact same
         // breadcrumb + subfolders/tracks builder, differing only in chrome.
         bool foldersTabDrill = IsFoldersTabDrill(state);
         bool isFolderExplorer = state.Page == "folder_detail" || foldersTabDrill;
@@ -6597,7 +6818,7 @@ public sealed partial class MainWindow : Window
         var page = new StackPanel { Spacing = 12, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0) };
         if (state.Page is "folders" or "folder_detail" || (state.Page == "library" && state.Tab == "folders"))
             page.Spacing = 0; // Folders pages: the breadcrumb's own bottom margin owns the gap above the list (no double gap at scroll=0)
-        // The All Songs → Folders tab drills in place with the same explorer
+        // The All Songs â†’ Folders tab drills in place with the same explorer
         // layout as the standalone folder detail (breadcrumb + folders/tracks).
         bool explorerGrid = isFolderExplorer && IsTrackGrid(state);
         bool explorerList = isFolderExplorer && !explorerGrid;
@@ -6699,7 +6920,7 @@ public sealed partial class MainWindow : Window
             page.Children.Add(heading);
         }
 
-        var filter = new TextBox { PlaceholderText = $"Filter {data.Title.ToLowerInvariant()}…", Visibility = Visibility.Collapsed, MinWidth = 240 };
+        var filter = new TextBox { PlaceholderText = $"Filter {data.Title.ToLowerInvariant()}â€¦", Visibility = Visibility.Collapsed, MinWidth = 240 };
         if (detailPageRoot is null && playlistDetailRoot is null && genreDetailRoot is null)
             page.Children.Add(filter);
 
@@ -7260,7 +7481,7 @@ public sealed partial class MainWindow : Window
             return detailPageRoot;
         }
         // Folders pages: no spacer row between the breadcrumb and the content
-        // below it — the breadcrumb's own bottom margin (10px incl. the card's
+        // below it â€” the breadcrumb's own bottom margin (10px incl. the card's
         // 6px top margin in grid view) is the entire gap. (The temporary
         // StackPanel's Spacing never applies here: children are reparented
         // into these wrapper grids, whose 12px spacer row was the extra gap.)
@@ -8504,7 +8725,7 @@ public sealed partial class MainWindow : Window
                 Margin = new Thickness(0, 0, 0, 12)
             };
             metadata.Children.Add(new TextBlock { Text = year > 0 ? year.ToString() : "Unknown year", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
-            metadata.Children.Add(new TextBlock { Text = " · ", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
+            metadata.Children.Add(new TextBlock { Text = " Â· ", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
             metadata.Children.Add(new TextBlock { Text = $"{tracks.Count} tracks", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
             Grid.SetRow(metadata, 2);
             info.Children.Add(metadata);
@@ -8619,7 +8840,7 @@ public sealed partial class MainWindow : Window
             Margin = new Thickness(0, 0, 0, 12)
         };
         metadata.Children.Add(new TextBlock { Text = $"{tracks.Count} tracks", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
-        metadata.Children.Add(new TextBlock { Text = " · ", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
+        metadata.Children.Add(new TextBlock { Text = " Â· ", FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
         metadata.Children.Add(new TextBlock { Text = durationText, FontSize = 13, Foreground = GetBrush("SecondaryTextBrush") });
         Grid.SetRow(metadata, 1);
         info.Children.Add(metadata);
@@ -9159,6 +9380,7 @@ public sealed partial class MainWindow : Window
 
     private void ShowTrackRowMenu(MusicTrack track, UIElement? anchor)
     {
+        EnsureModalOverlayHost();
         if (IsPlaylistDetailRoute)
             ModalOverlayHost.ShowPlaylistTrackRowActions(track, anchor);
         else
@@ -9234,7 +9456,7 @@ public sealed partial class MainWindow : Window
         ShowTrackRowMenu(row.Track, button);
     }
 
-    /// <summary>⋮ folder menu for a real track-table folder row (the row's
+    /// <summary>â‹® folder menu for a real track-table folder row (the row's
     /// OptionsRequested is routed here from PrepareTrackRow).</summary>
     private void ShowFolderMenuForItem(ArtworkNavigationItem row, UIElement anchor)
     {
@@ -9303,7 +9525,7 @@ public sealed partial class MainWindow : Window
             "artist" => new NavigationState("artist_detail", Key: item.Key),
             "album" => new NavigationState("album_detail", Key: item.Key, Label: item.Track?.Artist),
             "genre" => new NavigationState("genre_detail", Key: item.Key),
-            // Folder clicks from inside All Songs → Folders stay in that tab
+            // Folder clicks from inside All Songs â†’ Folders stay in that tab
             // (library route carrying the path); elsewhere they open the
             // standalone folder detail page.
             "folder" => _currentRoute.Page == "library" && _currentRoute.Tab == "folders"
@@ -10285,6 +10507,7 @@ public sealed partial class MainWindow : Window
         FrameworkElement? targetArt = null;
         if (fromPopup)
         {
+            EnsurePlaylistsOverlayGrid();
             PlaylistsOverlayGrid.Visibility = Visibility.Visible;
             PlaylistsOverlayGrid.Opacity = 1;
             PlaylistsOverlayGrid.UpdateLayout();
@@ -12349,7 +12572,7 @@ public sealed partial class MainWindow : Window
                 _player.PositionText = "0:00";
                 _player.DurationSeconds = 0.0;
                 _player.DurationText = "0:00";
-                NowPlayingSurface.SetArtwork(null);
+                NowPlayingSurface?.SetArtwork(null);
                 Interlocked.Increment(ref _playbackArtworkGeneration);
                 PlaybackArtwork.Source = null;
             }
@@ -12477,27 +12700,32 @@ public sealed partial class MainWindow : Window
     {
         _startupCancellation.Cancel();
         _novaRingStopped.TrySetResult(true); // never leave a waiter blocked on a closed window
-        DetachTitleBarRegionEvents();
+        if (_shellReady)
+            DetachTitleBarRegionEvents();
         CancelPreview();
         WallpaperLayer.WallpaperLuminanceChanged -= WallpaperLuminance_Changed;
         WallpaperLayer.SetThemeService(null);
         WallpaperLayer.CancelPendingLoad();
-        ShellContent.Appearance.PageLoaded -= AppearancePage_Loaded;
+        if (_shellReady && ContentFrame.Content is Pages.ShellPage)
+            ShellContent.Appearance.PageLoaded -= AppearancePage_Loaded;
         _routeNavigationCts?.Cancel();
         CancelArtworkLoads();
         _sidebarToggleUnlockTimer?.Stop();
         _isSidebarToggleBusy = false;
-        _themes.Changed -= OnThemeChanged;
-        _player.PropertyChanged -= OnPlayerPropertyChanged;
-        _player.TrackChanged -= OnPlayerTrackChanged;
-        _shell.Dispose();
-        _audioEngine.Dispose();
-        _images.Dispose();
-        _navigation.Dispose();
-        _tray.Dispose();
-        _windowsIntegration.Dispose();
+        if (_themes is not null) _themes.Changed -= OnThemeChanged;
+        if (_player is not null)
+        {
+            _player.PropertyChanged -= OnPlayerPropertyChanged;
+            _player.TrackChanged -= OnPlayerTrackChanged;
+        }
+        _shell?.Dispose();
+        _audioEngine?.Dispose();
+        _images?.Dispose();
+        _navigation?.Dispose();
+        _tray?.Dispose();
+        _windowsIntegration?.Dispose();
         _platform.Dispose();
-        _themes.Dispose();
+        _themes?.Dispose();
         _startupCancellation.Dispose();
     }
 

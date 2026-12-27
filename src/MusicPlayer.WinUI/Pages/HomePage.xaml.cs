@@ -25,7 +25,7 @@ public sealed partial class HomePage : UserControl
     public Border EmptyPlaylistsState => HomeEmptyPlaylists;
     public ScrollViewer PlaylistsScrollSurface => HomePlaylistsScrollViewer;
     public FrameworkElement EmptyStatesScrollSurface => HomeEmptyStatesHost;
-    public void UpdateShortcutLayout() => ConfigureShortcutGrid();
+    public void UpdateShortcutLayout() => ConfigureShortcutGrid(attachHover: true);
     public event RoutedEventHandler? NewPlaylistRequested;
 
     public void ResetLayout()
@@ -55,7 +55,7 @@ public sealed partial class HomePage : UserControl
         HorizontalAlignment = HorizontalAlignment.Stretch;
         VerticalAlignment = VerticalAlignment.Stretch;
         HomeRoot.SizeChanged += (_, args) => UpdatePanelWidth(args.NewSize.Width);
-        HomePanel.SizeChanged += (_, _) => ConfigureShortcutGrid();
+        HomePanel.SizeChanged += (_, _) => ConfigureShortcutGrid(attachHover: false);
         HomePlaylistsScrollViewer.SizeChanged += (_, _) => UpdatePlaylistCardLayout();
         HomePlaylistsHost.SizeChanged += (_, _) => UpdatePlaylistCardLayout();
         // Same hover/press animation as the toolbar pills.
@@ -77,14 +77,15 @@ public sealed partial class HomePage : UserControl
         // incorrectly measured ScrollViewer viewport.
         HomePanel.Width = double.NaN;
         HomePanel.HorizontalAlignment = HorizontalAlignment.Stretch;
-        ConfigureShortcutGrid();
+        ConfigureShortcutGrid(attachHover: false);
     }
 
-    private void ConfigureShortcutGrid()
+    private void ConfigureShortcutGrid(bool attachHover = false)
     {
         HomeShortcutsHost.Width = double.NaN;
         HomeShortcutsHost.HorizontalAlignment = HorizontalAlignment.Stretch;
         HomeShortcutsHost.Clip = null;
+        if (!attachHover) return;
         for (int index = 0; index < HomeShortcutsHost.Children.Count; index++)
         {
             if (HomeShortcutsHost.Children[index] is not Button card) continue;
